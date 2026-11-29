@@ -111,10 +111,22 @@ void Engine_GPU::ChooseLayout(const CellModel& model)
 			const int a1 = (thin + 1) % 3;
 			const int a2 = (thin + 2) % 3;
 			const bool planarSlab = (std::min(numLines[a1], numLines[a2])*2u >= 3u*numLines[thin])
-			                     && (numLines[a2] >= 64u);
+			                     && (std::max(numLines[a1], numLines[a2]) >= 64u);
 			const int rec = model.RecommendFastAxis();
 			if (planarSlab)
-				fast = a2;
+			{
+				// Thin slabs (<96 lines, e.g. tight PCB/package stackups): put thin on S (march
+				// axis, fast=a2) so every threadblock stays on one constant layer with minimal
+				// M-remainder waste. Thicker planar antenna boxes (>=96 lines with airbox above/
+				// below): put thin on M (fast=a1, 11-line slices) to isolate uniform airbox tiles
+				// whenever a1 is comparable to or longer than a2 (or <160 lines and a1 >= 0.9*a2).
+				if (numLines[thin] < 96u)
+					fast = (numLines[a2] >= 64u) ? a2 : a1;
+				else if ((numLines[a1] >= numLines[a2]) || ((numLines[thin] < 160u) && (numLines[a1]*10u >= numLines[a2]*9u)))
+					fast = a1;
+				else
+					fast = a2;
+			}
 			else if ((rec!=2) && (numLines[rec] >= 64u) && (numLines[rec]*4u >= 3u*numLines[2]))
 				fast = rec;
 		}
