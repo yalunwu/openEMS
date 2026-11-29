@@ -72,11 +72,11 @@ __global__ void energy_lines(const float* __restrict__ volt, const float* __rest
 	const unsigned int y = blockIdx.y*blockDim.y + threadIdx.y;
 	if (z>=L.nz || y>=L.ny)
 		return;
-	const size_t sn = (size_t)N.nx*N.ny*N.nz;
+	const size_t sn = (size_t)N.nx*N.ny*N.stride_z;
 	float E = 0, H = 0;
 	for (unsigned int x=0; x<L.nx; ++x)
 	{
-		const size_t i = nijk(N, 0, x, y, z);
+		const size_t i = ((size_t)x*N.ny + y)*N.stride_z + z;
 		E += volt[i]*volt[i];
 		E += volt[sn+i]*volt[sn+i];
 		E += volt[2*sn+i]*volt[2*sn+i];
@@ -482,17 +482,27 @@ unsigned int GPU_Backend_HIP::ComputeUnits() const
 	return d->ctx->compute_units;
 }
 
-bool GPU_Backend_HIP::InitFields(const Operator* op)
+bool GPU_Backend_HIP::InitFields(const Operator* op, const GPU_DeviceLayout& layout)
 {
 	unsigned int numLines[3];
 	for (int n=0; n<3; ++n)
 		numLines[n] = op->GetNumberOfLines(n, true);
-	d->dim.nx = numLines[0];
-	d->dim.ny = numLines[1];
-	d->dim.nz = numLines[2];
-	d->numCells = (size_t)numLines[0]*numLines[1]*numLines[2];
+	if ((layout.physN[0]!=numLines[0]) || (layout.physN[1]!=numLines[1]) || (layout.physN[2]!=numLines[2]))
+		return false;
+	d->layout = layout;
+	d->dim.nx = layout.devN[0];
+	d->dim.ny = layout.devN[1];
+	d->dim.nz = layout.devN[2];
+	d->dim.stride_z = layout.strideF;
+	for (int a=0; a<3; ++a)
+	{
+		d->dim.phys_s[a] = layout.physStride[a];
+		d->dim.inv_pi[a] = (uint8_t)layout.inv_pi[a];
+	}
+	d->numCells = (size_t)layout.physCells;
+	d->sNDev = (size_t)layout.sNDev;
 
-	// the main updates launch one block per x line along z, which the device limits (64k on NVIDIA): more
+	// the main updates launch one block per split line along z, which the device limits (64k on NVIDIA): more
 	// lines in launches of that many. From the properties: hipDeviceGetAttribute calls the CUDA driver API
 	// on NVIDIA, which the plugin does not link (MSVC keeps that call, GCC folds it away)
 	hipDeviceProp_t prop;
@@ -500,8 +510,8 @@ bool GPU_Backend_HIP::InitFields(const Operator* op)
 	if (prop.maxGridSize[2]>0)
 		d->max_grid_z = (unsigned int)prop.maxGridSize[2];
 
-	d->volt = d->Alloc<float>(3*d->numCells);
-	d->curr = d->Alloc<float>(3*d->numCells);
+	d->volt = d->Alloc<float>(3*d->sNDev);
+	d->curr = d->Alloc<float>(3*d->sNDev);
 	return true;
 }
 
@@ -515,8 +525,38 @@ static void CheckSize(size_t host_count, size_t device_count)
 void GPU_Backend_HIP::Download(bool currents, ArrayLib::ArrayNIJK<FDTD_FLOAT>& field)
 {
 	CheckSize(field.size(), 3*d->numCells);
+	if (field.layout()!=d->layout.LayoutName())
+		throw std::runtime_error("GPU_Backend_HIP: host and device field layout mismatch");
 	d->PinHostMemory(field.data(), field.size()*sizeof(FDTD_FLOAT));
-	HIP_Check(hipMemcpyAsync(field.data(), currents ? d->curr : d->volt, field.size()*sizeof(float), hipMemcpyDeviceToHost, d->Stream()), "download");
+	const float* dev = currents ? d->curr : d->volt;
+	float* host = field.data();
+	const size_t nf = d->dim.nz, sf = d->dim.stride_z;
+	if (sf==nf)
+	{
+		if (d->layout.delta==0)
+			HIP_Check(hipMemcpyAsync(host, dev, field.size()*sizeof(float), hipMemcpyDeviceToHost, d->Stream()), "download");
+		else
+			for (int cd=0; cd<3; ++cd)
+				HIP_Check(hipMemcpyAsync(host + (size_t)d->layout.pi[cd]*d->numCells, dev + (size_t)cd*d->sNDev,
+				                         d->numCells*sizeof(float), hipMemcpyDeviceToHost, d->Stream()), "download");
+	}
+	else
+	{
+		const size_t rows = (size_t)d->dim.nx*d->dim.ny;
+		const size_t width = nf*sizeof(float), spitch = sf*sizeof(float), dpitch = nf*sizeof(float);
+		const size_t maxChunk = 65535;
+		for (int cd=0; cd<3; ++cd)
+		{
+			const float* sc = dev + (size_t)cd*d->sNDev;
+			float* dc = host + (size_t)d->layout.pi[cd]*d->numCells;
+			for (size_t r=0; r<rows; r+=maxChunk)
+			{
+				const size_t h = std::min(maxChunk, rows - r);
+				HIP_Check(hipMemcpy2DAsync(dc + r*nf, dpitch, sc + r*sf, spitch, width, h,
+				                           hipMemcpyDeviceToHost, d->Stream()), "download2D");
+			}
+		}
+	}
 	d->Flush();
 }
 
@@ -679,7 +719,10 @@ void GPU_Backend_HIP::WaitSnapshot()
 bool GPU_Backend_HIP::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy)
 {
 	E_energy = H_energy = 0;
-	HIP_GridDim L = {numNodes[0], numNodes[1], numNodes[2]};
+	HIP_GridDim L = {};
+	L.nx = numNodes[d->layout.split];
+	L.ny = numNodes[d->layout.mid];
+	L.nz = numNodes[d->layout.fast];
 	if ((L.nx>d->dim.nx) || (L.ny>d->dim.ny) || (L.nz>d->dim.nz))
 		return false;
 	const size_t count = (size_t)L.ny*L.nz;

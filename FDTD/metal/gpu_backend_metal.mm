@@ -150,11 +150,12 @@ id<MTLBuffer> GPU_Backend_Metal::Impl::NewBuffer(size_t bytes, const void* data)
 	return buf;
 }
 
+static_assert(sizeof(GPU_Backend_Metal::Impl::CopyFieldsParams) == 32, "CopyFieldsParams MSL layout mismatch");
 static_assert(sizeof(GPU_Backend_Metal::Impl::WFTile) == 36, "WF_Tile MSL layout mismatch");
 static_assert(sizeof(GPU_Backend_Metal::Impl::WFBoxBlock) == 20, "WF_BoxBlock MSL layout mismatch");
-static_assert(sizeof(GPU_Backend_Metal::Impl::WFParams) == 28, "WF_Params MSL layout mismatch");
-static_assert(sizeof(GPU_Backend_Metal::Impl::WFClassifyParams) == 36, "WF_ClassifyParams MSL layout mismatch");
-static_assert(sizeof(GPU_Backend_Metal::Impl::WFCopyParams) == 48, "WF_CopyParams MSL layout mismatch");
+static_assert(sizeof(GPU_Backend_Metal::Impl::WFParams) == 32, "WF_Params MSL layout mismatch");
+static_assert(sizeof(GPU_Backend_Metal::Impl::WFClassifyParams) == 40, "WF_ClassifyParams MSL layout mismatch");
+static_assert(sizeof(GPU_Backend_Metal::Impl::WFCopyParams) == 56, "WF_CopyParams MSL layout mismatch");
 
 uint64_t GPU_Backend_Metal::Impl::RegisterResource(id<MTLBuffer> buf)
 {
@@ -245,6 +246,7 @@ GPU_Backend_Metal* GPU_Backend_Metal::New()
 	impl->ctx->queue = [device newCommandQueue];
 	impl->device = device;
 	impl->numCells = 0;
+	impl->sNDev = 0;
 	return new GPU_Backend_Metal(impl);
 }
 
@@ -254,6 +256,7 @@ GPU_Backend* GPU_Backend_Metal::NewSubGridBackend()
 	impl->ctx = d->ctx;
 	impl->device = d->device;
 	impl->numCells = 0;
+	impl->sNDev = 0;
 	return new GPU_Backend_Metal(impl);
 }
 
@@ -329,15 +332,18 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 	unsigned int numLines[3];
 	for (int n=0; n<3; ++n)
 		numLines[n] = op->GetNumberOfLines(n, true);
-	if ((m.numLines[0]!=numLines[0]) || (m.numLines[1]!=numLines[1]) || (m.numLines[2]!=numLines[2]))
+	if ((m.layout.physN[0]!=numLines[0]) || (m.layout.physN[1]!=numLines[1]) || (m.layout.physN[2]!=numLines[2]))
 		return false;
-	d->dim.nx = numLines[0];
-	d->dim.ny = numLines[1];
-	d->dim.nz = numLines[2];
-	d->numCells = (size_t)numLines[0]*numLines[1]*numLines[2];
+	d->layout = m.layout;
+	d->dim.nx = m.layout.devN[0];
+	d->dim.ny = m.layout.devN[1];
+	d->dim.nz = m.layout.devN[2];
+	d->dim.stride_z = m.layout.strideF;
+	d->numCells = (size_t)m.layout.physCells;
+	d->sNDev = (size_t)m.layout.sNDev;
 
 	// the fields: bound to the main kernels, reached through pointers by the extensions
-	const size_t bytes = 3*d->numCells*sizeof(float);
+	const size_t bytes = 3*d->sNDev*sizeof(float);
 	d->volt = d->NewBuffer(bytes);
 	d->curr = d->NewBuffer(bytes);
 	for (id<MTLBuffer> f : {d->volt, d->curr})
@@ -385,9 +391,9 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 			std::cout << "GPU_Backend_Metal: cell model, " << (f ? "currents" : "voltages") << ": " << src.combos.size() << " combinations, "
 			          << src.numSlots << " state slots of " << src.slotFloats << " floats, " << src.poles.size() << " poles" << std::endl;
 	}
-	d->base_mem_bytes = 2*bytes + total + 2*d->numCells*(d->cm_index16 ? 2 : 4);
+	d->base_mem_bytes = 2*bytes + total + 2*d->sNDev*(d->cm_index16 ? 2 : 4);
 	if (g_settings.GetVerboseLevel()>0)
-		std::cout << "GPU_Backend_Metal: cell model on the device, " << (total + 2*d->numCells*(d->cm_index16 ? 2 : 4))/1048576
+		std::cout << "GPU_Backend_Metal: cell model on the device, " << (total + 2*d->sNDev*(d->cm_index16 ? 2 : 4))/1048576
 		          << " MiB, " << (d->cm_index16 ? 16 : 32) << " bit node index" << std::endl;
 
 	// compile the kernels now, not in the first timestep
@@ -399,7 +405,7 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 {
 	CM_Box b;
-	if (!GPU_UpdateBox(box, d->dim.nx, d->dim.ny, d->dim.nz, b))
+	if (!GPU_UpdateBox(box, d->layout, b))
 		return;
 	const char* name = voltages ? (d->cm_index16 ? "cm_voltages16" : "cm_voltages32") : (d->cm_index16 ? "cm_currents16" : "cm_currents32");
 	id<MTLComputePipelineState> pso = d->Pipeline(name);
@@ -409,7 +415,7 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 	[enc setBuffer:(voltages ? d->curr : d->volt) offset:0 atIndex:1];
 	[enc setBuffer:d->cm_index[voltages ? 0 : 1] offset:0 atIndex:2];
 	[enc setBytes:&d->cm_field[voltages ? 0 : 1] length:sizeof(CM_Field) atIndex:3];
-	const uint32_t grid[3] = {d->dim.nx, d->dim.ny, d->dim.nz};   // CM_Grid
+	const uint32_t grid[4] = {d->dim.nx, d->dim.ny, d->dim.nz, d->dim.stride_z};   // CM_Grid
 	[enc setBytes:grid length:sizeof(grid) atIndex:4];
 	[enc setBytes:&b length:sizeof(CM_Box) atIndex:5];
 	d->Dispatch(pso, b.z1-b.z0, b.y1-b.y0, b.x1-b.x0);
@@ -428,13 +434,13 @@ static size_t MetalWF2SharedBytes(unsigned int TZ, unsigned int TY)
 	return (bytes + 15u) & ~size_t(15);
 }
 
-static std::vector<GPU_Backend_Metal::Impl::WFBoxBlock> MetalBuildBoxBlocks(const std::vector<Engine_Box>& boxes, unsigned int nx, unsigned int ny, unsigned int nz)
+static std::vector<GPU_Backend_Metal::Impl::WFBoxBlock> MetalBuildBoxBlocks(const std::vector<Engine_Box>& boxes, const GPU_DeviceLayout& layout)
 {
 	std::vector<GPU_Backend_Metal::Impl::WFBoxBlock> out;
 	for (const Engine_Box& eb : boxes)
 	{
 		CM_Box b;
-		if (!GPU_UpdateBox(eb, nx, ny, nz, b))
+		if (!GPU_UpdateBox(eb, layout, b))
 			continue;
 		for (uint32_t x=b.x0; x<b.x1; ++x)
 			for (uint32_t y0=b.y0; y0<b.y1; y0+=8u)
@@ -588,7 +594,7 @@ bool GPU_Backend_Metal::PrepareWavefront(const GPU_WavefrontPlan& plan)
 		}
 	}
 
-	const size_t field_bytes = 3*d->numCells*sizeof(float);
+	const size_t field_bytes = 3*d->sNDev*sizeof(float);
 	const size_t need = 2*field_bytes + (d->cm_state_size[0] + d->cm_state_size[1])*sizeof(float);
 	const size_t rec = (size_t)[d->device recommendedMaxWorkingSetSize];
 	if ((rec>0) && (d->base_mem_bytes + need > (rec*3)/4))
@@ -632,7 +638,7 @@ bool GPU_Backend_Metal::PrepareWavefront(const GPU_WavefrontPlan& plan)
 			ReleaseWavefront();
 			return false;
 		}
-		Impl::WFClassifyParams cp = { d->dim.nx, d->dim.ny, d->dim.nz, WZ, WY, w.XC, nz_t, ny_t, nx_t };
+		Impl::WFClassifyParams cp = { d->dim.nx, d->dim.ny, d->dim.nz, d->dim.stride_z, WZ, WY, w.XC, nz_t, ny_t, nx_t };
 		id<MTLComputePipelineState> pso_cls = d->Pipeline(d->cm_index16 ? "cm_wf2_classify16" : "cm_wf2_classify32");
 		id<MTLComputeCommandEncoder> enc = d->Encoder();
 		[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -708,7 +714,8 @@ bool GPU_Backend_Metal::PrepareWavefront(const GPU_WavefrontPlan& plan)
 	w.pyr_i_count.assign(w.K, 0);
 	if (!plan.pyramids.empty() || !plan.extraVolt0.empty())
 	{
-		const unsigned int lim[3] = {d->dim.nx, d->dim.ny, d->dim.nz};
+		// SubstepBox operates in physical coordinates; MetalBuildBoxBlocks converts to device coordinates
+		const unsigned int lim[3] = {d->layout.physN[0], d->layout.physN[1], d->layout.physN[2]};
 		for (unsigned int t=0; t<w.K; ++t)
 		{
 			std::vector<Engine_Box> bv_list, bi_list;
@@ -723,8 +730,8 @@ bool GPU_Backend_Metal::PrepareWavefront(const GPU_WavefrontPlan& plan)
 			}
 			if ((t==0) && !plan.extraVolt0.empty())
 				bv_list.insert(bv_list.end(), plan.extraVolt0.begin(), plan.extraVolt0.end());
-			std::vector<Impl::WFBoxBlock> vb = MetalBuildBoxBlocks(bv_list, d->dim.nx, d->dim.ny, d->dim.nz);
-			std::vector<Impl::WFBoxBlock> ib = MetalBuildBoxBlocks(bi_list, d->dim.nx, d->dim.ny, d->dim.nz);
+			std::vector<Impl::WFBoxBlock> vb = MetalBuildBoxBlocks(bv_list, d->layout);
+			std::vector<Impl::WFBoxBlock> ib = MetalBuildBoxBlocks(bi_list, d->layout);
 			if (!vb.empty())
 			{
 				w.pyr_v[t] = d->TryNewBuffer(vb.size()*sizeof(Impl::WFBoxBlock), vb.data());
@@ -740,7 +747,7 @@ bool GPU_Backend_Metal::PrepareWavefront(const GPU_WavefrontPlan& plan)
 		}
 		if (!plan.pyramids.empty())
 		{
-			std::vector<Impl::WFBoxBlock> cb = MetalBuildBoxBlocks(plan.pyramids, d->dim.nx, d->dim.ny, d->dim.nz);
+			std::vector<Impl::WFBoxBlock> cb = MetalBuildBoxBlocks(plan.pyramids, d->layout);
 			if (!cb.empty())
 			{
 				w.pyr_copy = d->TryNewBuffer(cb.size()*sizeof(Impl::WFBoxBlock), cb.data());
@@ -779,7 +786,7 @@ void GPU_Backend_Metal::WavefrontStep(unsigned int k)
 	Impl::Wavefront& w = d->wf;
 	id<MTLComputeCommandEncoder> enc = d->Encoder();
 	Impl::WFParams P;
-	P.nx = d->dim.nx; P.ny = d->dim.ny; P.nz = d->dim.nz;
+	P.nx = d->dim.nx; P.ny = d->dim.ny; P.nz = d->dim.nz; P.stride_z = d->dim.stride_z;
 	if (k==1)
 	{
 		P.TZ = 32; P.TY = 8; P.XC = 8; P.num_tiles = 0;
@@ -882,7 +889,7 @@ void GPU_Backend_Metal::WavefrontPyramidUpdate(bool currents, unsigned int subst
 	[enc setBuffer:(currents ? d->volt : d->curr) offset:0 atIndex:1];
 	[enc setBuffer:d->cm_index[currents ? 1 : 0] offset:0 atIndex:2];
 	[enc setBytes:&d->cm_field[currents ? 1 : 0] length:sizeof(CM_Field) atIndex:3];
-	const uint32_t grid[3] = {d->dim.nx, d->dim.ny, d->dim.nz};
+	const uint32_t grid[4] = {d->dim.nx, d->dim.ny, d->dim.nz, d->dim.stride_z};
 	[enc setBytes:grid length:sizeof(grid) atIndex:4];
 	[enc setBuffer:(currents ? w.pyr_i[substep] : w.pyr_v[substep]) offset:0 atIndex:5];
 	[enc setBytes:&count length:sizeof(count) atIndex:6];
@@ -895,7 +902,7 @@ void GPU_Backend_Metal::CopyWavefrontPyramids()
 	if (!w.pyr_copy_count)
 		return;
 	Impl::WFCopyParams P = {
-		d->dim.nx, d->dim.ny, d->dim.nz, w.pyr_copy_count,
+		d->dim.nx, d->dim.ny, d->dim.nz, d->dim.stride_z, w.pyr_copy_count, 0u,
 		d->cm_field[0].numSlots, d->cm_field[1].numSlots,
 		d->cm_slot_floats[0], d->cm_slot_floats[1],
 		w.vstate ? 1u : 0u, w.istate ? 1u : 0u
@@ -1045,8 +1052,11 @@ bool GPU_Backend_Metal::SnapshotFields(const FDTD_FLOAT* &volt, const FDTD_FLOAT
 	[enc setBuffer:d->curr offset:0 atIndex:1];
 	[enc setBuffer:d->snap_volt offset:0 atIndex:2];
 	[enc setBuffer:d->snap_curr offset:0 atIndex:3];
-	const uint32_t grid[3] = {d->dim.nx, d->dim.ny, d->dim.nz};   // CM_Grid
-	[enc setBytes:grid length:sizeof(grid) atIndex:4];
+	const Impl::CopyFieldsParams cp = {
+		d->dim.nx, d->dim.ny, d->dim.nz, d->dim.stride_z,
+		(uint32_t)d->layout.pi[0], (uint32_t)d->layout.pi[1], (uint32_t)d->layout.pi[2], 0u
+	};
+	[enc setBytes:&cp length:sizeof(cp) atIndex:4];
 	d->Dispatch(pso, d->dim.nz, d->dim.ny, 3*(size_t)d->dim.nx);
 	// commit without waiting: the next timesteps are encoded into a new command buffer,
 	// which the device executes after this one
@@ -1067,7 +1077,10 @@ void GPU_Backend_Metal::WaitSnapshot()
 bool GPU_Backend_Metal::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy)
 {
 	E_energy = H_energy = 0;
-	Metal_GridDim L = {numNodes[0], numNodes[1], numNodes[2]};
+	const Metal_GridDim L = {
+		numNodes[d->layout.split], numNodes[d->layout.mid],
+		numNodes[d->layout.fast], numNodes[d->layout.fast]
+	};
 	if ((L.nx>d->dim.nx) || (L.ny>d->dim.ny) || (L.nz>d->dim.nz))
 		return false;
 	const size_t count = (size_t)L.ny*L.nz;
@@ -1082,7 +1095,8 @@ bool GPU_Backend_Metal::CalcFastEnergy(const unsigned int numNodes[3], double& E
 	[enc setBuffer:d->volt offset:0 atIndex:0];
 	[enc setBuffer:d->curr offset:0 atIndex:1];
 	[enc setBuffer:d->energy offset:0 atIndex:2];
-	const uint32_t grid[3] = {d->dim.nx, d->dim.ny, d->dim.nz}, lines[3] = {L.nx, L.ny, L.nz};   // CM_Grid
+	const uint32_t grid[4] = {d->dim.nx, d->dim.ny, d->dim.nz, d->dim.stride_z};
+	const uint32_t lines[4] = {L.nx, L.ny, L.nz, L.stride_z};
 	[enc setBytes:grid length:sizeof(grid) atIndex:3];
 	[enc setBytes:lines length:sizeof(lines) atIndex:4];
 	d->Dispatch(pso, L.nz, L.ny);
@@ -1100,5 +1114,27 @@ bool GPU_Backend_Metal::CalcFastEnergy(const unsigned int numNodes[3], double& E
 void GPU_Backend_Metal::Download(bool currents, ArrayLib::ArrayNIJK<FDTD_FLOAT>& field)
 {
 	d->Flush();
-	CopyField([(currents ? d->curr : d->volt) contents], field.data(), 3*d->numCells*sizeof(float), field.size()*sizeof(FDTD_FLOAT));
+	if (field.size()!=3*d->numCells)
+		throw std::runtime_error("GPU_Backend_Metal: host and device field size mismatch");
+	if (field.layout()!=d->layout.LayoutName())
+		throw std::runtime_error("GPU_Backend_Metal: host and device field layout mismatch");
+	const float* src = static_cast<const float*>([(currents ? d->curr : d->volt) contents]);
+	FDTD_FLOAT* dst = field.data();
+	if (d->layout.IsIdentityUnpadded())
+	{
+		CopyField(src, dst, 3*d->numCells*sizeof(float), field.size()*sizeof(FDTD_FLOAT));
+		return;
+	}
+	const size_t rows = (size_t)d->dim.nx*d->dim.ny;
+	const size_t nf = d->dim.nz, sf = d->dim.stride_z;
+	for (int cd=0; cd<3; ++cd)
+	{
+		const float* sc = src + (size_t)cd*d->sNDev;
+		FDTD_FLOAT* dc = dst + (size_t)d->layout.pi[cd]*d->numCells;
+		if (sf==nf)
+			std::memcpy(dc, sc, d->numCells*sizeof(float));
+		else
+			for (size_t r=0; r<rows; ++r)
+				std::memcpy(dc + r*nf, sc + r*sf, nf*sizeof(float));
+	}
 }

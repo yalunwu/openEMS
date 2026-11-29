@@ -38,7 +38,7 @@ __global__ void cm_voltages(float* __restrict__ V, const float* __restrict__ I, 
 	const unsigned int x = b.x0 + blockIdx.z;
 	if ((z>=b.z1) || (y>=b.y1))
 		return;
-	cm_update_voltages<Index>(V, I, index, F, N.nx, N.ny, N.nz, x, y, z);
+	cm_update_voltages<Index>(V, I, index, F, N.nx, N.ny, N.nz, N.stride_z, x, y, z);
 }
 
 template <typename Index>
@@ -49,7 +49,7 @@ __global__ void cm_currents(float* __restrict__ I, const float* __restrict__ V, 
 	const unsigned int x = b.x0 + blockIdx.z;
 	if ((z>=b.z1) || (y>=b.y1))
 		return;
-	cm_update_currents<Index>(I, V, index, F, N.nx, N.ny, N.nz, x, y, z);
+	cm_update_currents<Index>(I, V, index, F, N.nx, N.ny, N.nz, N.stride_z, x, y, z);
 }
 
 // The fused step (GPU_Backend::PrepareFused()): the voltages and currents of a timestep in one pass, from the fields
@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(512) cm_fused(const float* __restrict__ Vin, c
 	const unsigned int xs = blockIdx.z*XC, xe = min(xs+XC, N.nx);
 	const bool in_grid = (z<N.nz) && (y<N.ny);
 	const bool owner = in_grid && (tz+1<TZ) && (ty+1<TY);
-	const A sy = N.nz, sx = (A)N.ny*N.nz, sN = (A)N.nx*sx;
+	const A sy = N.stride_z, sx = (A)N.ny*sy, sN = (A)N.nx*sx;
 	const unsigned int sc = TY*TZ;
 	float* s = sV + ty*TZ + tz;
 	// the new voltages of line x, stored if owned
@@ -116,7 +116,7 @@ __global__ void __launch_bounds__(512) cm_fused(const float* __restrict__ Vin, c
 		if (in_grid && (x<N.nx))
 		{
 			const bool own = owner && (x<xe);
-			cm_voltage_values<Index, A>(Vin, Iin, iv, FV, N.nx, N.ny, N.nz, x, y, z, v0, v1, v2, own, vstate);
+			cm_voltage_values<Index, A>(Vin, Iin, iv, FV, N.nx, N.ny, N.nz, N.stride_z, x, y, z, v0, v1, v2, own, vstate);
 			if (own)
 			{
 				const A i = x*sx + y*sy + z;
@@ -157,9 +157,9 @@ __global__ void cm_late_currents(float* __restrict__ I, float* __restrict__ Iout
 	const uint64_t n = (uint64_t)blockIdx.x*blockDim.x + threadIdx.x;
 	if (n>=count)
 		return;
-	const uint64_t i = list[n], sN = (uint64_t)N.nx*N.ny*N.nz;
-	const unsigned int z = i%N.nz, y = (i/N.nz)%N.ny, x = i/((uint64_t)N.nz*N.ny);
-	cm_update_currents<Index>(I, V, index, F, N.nx, N.ny, N.nz, x, y, z);
+	const uint64_t i = list[n], sN = (uint64_t)N.nx*N.ny*N.stride_z;
+	const unsigned int z = (unsigned int)(i%N.stride_z), y = (unsigned int)((i/N.stride_z)%N.ny), x = (unsigned int)(i/((uint64_t)N.stride_z*N.ny));
+	cm_update_currents<Index>(I, V, index, F, N.nx, N.ny, N.nz, N.stride_z, x, y, z);
 	Iout[i] = I[i];
 	Iout[sN+i] = I[sN+i];
 	Iout[2*sN+i] = I[2*sN+i];
@@ -196,9 +196,7 @@ static void HIP_HostScanState(const GPU_CellModel::Field& src, uint8_t& max_cf, 
 
 bool GPU_Backend_HIP::Init(const Operator* op, const GPU_CellModel& m)
 {
-	if (!InitFields(op))
-		return false;
-	if ((m.numLines[0]!=d->dim.nx) || (m.numLines[1]!=d->dim.ny) || (m.numLines[2]!=d->dim.nz))
+	if (!InitFields(op, m.layout))
 		return false;
 	d->cm_index16 = m.Index16();
 	d->cm_has_disp = false;
@@ -258,7 +256,7 @@ static void HIP_CM_Update(GPU_Backend_HIP::Impl* d, bool voltages, const Engine_
 {
 	const HIP_GridDim N = d->dim;
 	CM_Box all;
-	if (!GPU_UpdateBox(box, N.nx, N.ny, N.nz, all))
+	if (!GPU_UpdateBox(box, d->layout, all))
 		return;
 	const unsigned int nz = all.z1-all.z0, ny = all.y1-all.y0;
 	// a block per x line: in launches of at most max_grid_z lines, each from its first line b.x0
@@ -322,7 +320,7 @@ bool GPU_Backend_HIP::PrepareFused(const std::vector<uint64_t>& late)
 	}
 	// the second buffers: only a speed-up, without the memory the main updates stay separate. They
 	// leave some memory free (256 MiB or 5 %), for what is allocated later (energy sums, snapshots)
-	const size_t need = (2*3*d->numCells + d->cm_state_size[0])*sizeof(float) + (late.empty() ? 0 : d->numCells/8 + 8*late.size());
+	const size_t need = (2*3*d->sNDev + d->cm_state_size[0])*sizeof(float) + (late.empty() ? 0 : d->sNDev/8 + 8*late.size());
 	size_t free_bytes = 0, total_bytes = 0;
 	if ((hipMemGetInfo(&free_bytes, &total_bytes)==hipSuccess)
 	    && (free_bytes < need + std::max<size_t>((size_t)256 << 20, total_bytes/20)))
@@ -333,8 +331,8 @@ bool GPU_Backend_HIP::PrepareFused(const std::vector<uint64_t>& late)
 		return false;
 	}
 	(void)hipGetLastError();
-	f.volt = d->TryAlloc<float>(3*d->numCells);
-	f.curr = f.volt ? d->TryAlloc<float>(3*d->numCells) : NULL;
+	f.volt = d->TryAlloc<float>(3*d->sNDev);
+	f.curr = f.volt ? d->TryAlloc<float>(3*d->sNDev) : NULL;
 	f.vstate = f.curr ? d->TryAlloc<float>(std::max<size_t>(d->cm_state_size[0], 1)) : NULL;
 	if (f.vstate==NULL)
 	{
@@ -345,7 +343,7 @@ bool GPU_Backend_HIP::PrepareFused(const std::vector<uint64_t>& late)
 	}
 	if (!late.empty())
 	{
-		std::vector<uint32_t> bits((d->numCells + 31)/32, 0);
+		std::vector<uint32_t> bits((d->sNDev + 31)/32, 0);
 		for (uint64_t n : late)
 			bits[n>>5] |= 1u<<(n&31);
 		f.late = d->Alloc<uint32_t>(bits.size(), bits.data());
@@ -353,8 +351,10 @@ bool GPU_Backend_HIP::PrepareFused(const std::vector<uint64_t>& late)
 		f.count = late.size();
 	}
 	if (g_settings.GetVerboseLevel()>0)
-		std::cout << "GPU_Backend_HIP: fused step, tiles of " << f.TZ-1 << "x" << f.TY-1 << " nodes (z, y), chunks of " << f.XC << " lines along x, "
-		          << (2*3*d->numCells + d->cm_state_size[0])*sizeof(float)/1048576 << " MiB for the second field buffers" << std::endl;
+		std::cout << "GPU_Backend_HIP: fused step, tiles of " << f.TZ-1 << "x" << f.TY-1 << " nodes ("
+		          << (char)('x'+d->layout.fast) << ", " << (char)('x'+d->layout.mid) << "), chunks of " << f.XC << " lines along "
+		          << (char)('x'+d->layout.split) << ", "
+		          << (2*3*d->sNDev + d->cm_state_size[0])*sizeof(float)/1048576 << " MiB for the second field buffers" << std::endl;
 	return true;
 }
 
@@ -389,7 +389,7 @@ void GPU_Backend_HIP::FusedUpdate()
 	if (timed)
 		HIP_KernelTimes::Begin(d->Stream());
 	// the index arithmetic in 32 bit where all values of a field have such an index (fewer instructions)
-	const bool a32 = 3*d->numCells <= UINT32_MAX;
+	const bool a32 = 3*d->sNDev <= UINT32_MAX;
 	if (d->cm_index16)
 		a32 ? HIP_LaunchFused<uint16_t, uint32_t>(d) : HIP_LaunchFused<uint16_t, uint64_t>(d);
 	else
@@ -491,8 +491,8 @@ cm_wf2_kernel(const float* __restrict__ Vin, const float* __restrict__ Iin,
 	const bool in_v2 = in_v1 && (tx>=1u) && (tx + 1u < TZ) && (ty>=1u) && (ty + 1u < TY);
 	const bool in_i2 = in_v2 && (tx + 2u < TZ) && (ty + 2u < TY);
 
-	const uint64_t sy = (uint64_t)N.nz;
-	const uint64_t sx = (uint64_t)N.ny*(uint64_t)N.nz;
+	const uint64_t sy = (uint64_t)N.stride_z;
+	const uint64_t sx = (uint64_t)N.ny*sy;
 	const uint64_t sN = (uint64_t)N.nx*sx;
 	const uint64_t dy = (y>0) ? sy : (uint64_t)0;
 	const uint64_t dz = (z>0) ? (uint64_t)1 : (uint64_t)0;
@@ -723,8 +723,8 @@ cm_wf2_stateful(const float* __restrict__ Vin, const float* __restrict__ Iin,
 	const bool in_v2 = in_v1 && (tx>=1u) && (tx + 1u < TZ) && (ty>=1u) && (ty + 1u < TY);
 	const bool in_i2 = in_v2 && (tx + 2u < TZ) && (ty + 2u < TY);
 
-	const uint64_t sy = (uint64_t)N.nz;
-	const uint64_t sx = (uint64_t)N.ny*(uint64_t)N.nz;
+	const uint64_t sy = (uint64_t)N.stride_z;
+	const uint64_t sx = (uint64_t)N.ny*sy;
 	const uint64_t sN = (uint64_t)N.nx*sx;
 	const uint64_t dy = (y>0) ? sy : (uint64_t)0;
 	const uint64_t dz = (z>0) ? (uint64_t)1 : (uint64_t)0;
@@ -926,7 +926,7 @@ __global__ void cm_wf2_classify(const Index* __restrict__ iv, const Index* __res
 	const unsigned int y1 = min(N.ny, ye + 2u);
 	const unsigned int z1 = min(N.nz, ze + 2u);
 
-	const uint64_t sx = (uint64_t)N.ny*N.nz, sy = (uint64_t)N.nz;
+	const uint64_t sy = (uint64_t)N.stride_z, sx = (uint64_t)N.ny*sy;
 	const uint64_t ref_idx = (uint64_t)x0*sx + (uint64_t)y0*sy + z0;
 	const uint32_t ref_v = (uint32_t)iv[ref_idx];
 	const uint32_t ref_i = (uint32_t)ii[ref_idx];
@@ -1001,7 +1001,7 @@ __global__ void cm_voltages_boxes(float* __restrict__ V, const float* __restrict
 	const unsigned int y = b.y0 + threadIdx.y;
 	if ((z>=b.z1) || (y>=b.y1))
 		return;
-	cm_update_voltages<Index>(V, I, index, F, N.nx, N.ny, N.nz, b.x, y, z);
+	cm_update_voltages<Index>(V, I, index, F, N.nx, N.ny, N.nz, N.stride_z, b.x, y, z);
 }
 
 template <typename Index>
@@ -1016,7 +1016,7 @@ __global__ void cm_currents_boxes(float* __restrict__ I, const float* __restrict
 	const unsigned int y = b.y0 + threadIdx.y;
 	if ((z>=b.z1) || (y>=b.y1))
 		return;
-	cm_update_currents<Index>(I, V, index, F, N.nx, N.ny, N.nz, b.x, y, z);
+	cm_update_currents<Index>(I, V, index, F, N.nx, N.ny, N.nz, N.stride_z, b.x, y, z);
 }
 
 __global__ void cm_copy_boxes(const float* __restrict__ Vin, const float* __restrict__ Iin,
@@ -1033,8 +1033,8 @@ __global__ void cm_copy_boxes(const float* __restrict__ Vin, const float* __rest
 	const unsigned int y = b.y0 + threadIdx.y;
 	if ((z>=b.z1) || (y>=b.y1))
 		return;
-	const uint64_t sN = (uint64_t)N.nx*N.ny*N.nz;
-	const uint64_t i = ((uint64_t)b.x*N.ny + y)*N.nz + z;
+	const uint64_t sN = (uint64_t)N.nx*N.ny*N.stride_z;
+	const uint64_t i = ((uint64_t)b.x*N.ny + y)*N.stride_z + z;
 	Vout[i] = Vin[i];
 	Vout[sN + i] = Vin[sN + i];
 	Vout[2u*sN + i] = Vin[2u*sN + i];
@@ -1065,13 +1065,13 @@ static size_t WF2SharedBytes(unsigned int TZ, unsigned int TY)
 	return (size_t)3u*(TY*s0 + (TY - 1u)*sI_st + (TY - 2u)*s1)*sizeof(float);
 }
 
-static std::vector<GPU_Backend_HIP::Impl::WFBoxBlock> BuildBoxBlocks(const std::vector<Engine_Box>& boxes, unsigned int nx, unsigned int ny, unsigned int nz)
+static std::vector<GPU_Backend_HIP::Impl::WFBoxBlock> BuildBoxBlocks(const std::vector<Engine_Box>& boxes, const GPU_DeviceLayout& layout)
 {
 	std::vector<GPU_Backend_HIP::Impl::WFBoxBlock> out;
 	for (const Engine_Box& eb : boxes)
 	{
 		CM_Box b;
-		if (!GPU_UpdateBox(eb, nx, ny, nz, b))
+		if (!GPU_UpdateBox(eb, layout, b))
 			continue;
 		for (uint32_t x=b.x0; x<b.x1; ++x)
 			for (uint32_t y0=b.y0; y0<b.y1; y0+=8u)
@@ -1169,7 +1169,7 @@ bool GPU_Backend_HIP::PrepareWavefront(const GPU_WavefrontPlan& plan)
 			}
 		}
 	}
-	const bool a32 = 3*d->numCells <= UINT32_MAX;
+	const bool a32 = 3*d->sNDev <= UINT32_MAX;
 	const bool need_vb = !plan.pyramids.empty() || !plan.extraVolt0.empty();
 	const bool need_pyr = !plan.pyramids.empty();
 	const bool helpers_ok = d->cm_index16 ? HIP_CheckWFHelperKernels<uint16_t>(a32, plan.k==2, need_vb, need_pyr)
@@ -1250,7 +1250,7 @@ bool GPU_Backend_HIP::PrepareWavefront(const GPU_WavefrontPlan& plan)
 		}
 	}
 
-	const size_t need = (2*3*d->numCells + d->cm_state_size[0] + d->cm_state_size[1])*sizeof(float);
+	const size_t need = (2*3*d->sNDev + d->cm_state_size[0] + d->cm_state_size[1])*sizeof(float);
 	size_t free_bytes = 0, total_bytes = 0;
 	if ((hipMemGetInfo(&free_bytes, &total_bytes)==hipSuccess)
 	    && (free_bytes < need + std::max<size_t>((size_t)256 << 20, total_bytes/20)))
@@ -1261,8 +1261,8 @@ bool GPU_Backend_HIP::PrepareWavefront(const GPU_WavefrontPlan& plan)
 		return false;
 	}
 	(void)hipGetLastError();
-	w.volt = d->TryAlloc<float>(3*d->numCells);
-	w.curr = w.volt ? d->TryAlloc<float>(3*d->numCells) : NULL;
+	w.volt = d->TryAlloc<float>(3*d->sNDev);
+	w.curr = w.volt ? d->TryAlloc<float>(3*d->sNDev) : NULL;
 	if (w.curr && (d->cm_state_size[0]>0))
 		w.vstate = d->TryAllocInit<float>(d->cm_state_size[0]);
 	if (w.curr && (d->cm_state_size[1]>0))
@@ -1368,7 +1368,7 @@ bool GPU_Backend_HIP::PrepareWavefront(const GPU_WavefrontPlan& plan)
 	w.pyr_i_count.assign(w.K, 0);
 	if (!plan.pyramids.empty() || !plan.extraVolt0.empty())
 	{
-		const unsigned int lim[3] = {d->dim.nx, d->dim.ny, d->dim.nz};
+		const unsigned int* lim = d->layout.physN;
 		for (unsigned int t=0; t<w.K; ++t)
 		{
 			std::vector<Engine_Box> bv_list, bi_list;
@@ -1383,8 +1383,8 @@ bool GPU_Backend_HIP::PrepareWavefront(const GPU_WavefrontPlan& plan)
 			}
 			if ((t==0) && !plan.extraVolt0.empty())
 				bv_list.insert(bv_list.end(), plan.extraVolt0.begin(), plan.extraVolt0.end());
-			std::vector<Impl::WFBoxBlock> vb = BuildBoxBlocks(bv_list, d->dim.nx, d->dim.ny, d->dim.nz);
-			std::vector<Impl::WFBoxBlock> ib = BuildBoxBlocks(bi_list, d->dim.nx, d->dim.ny, d->dim.nz);
+			std::vector<Impl::WFBoxBlock> vb = BuildBoxBlocks(bv_list, d->layout);
+			std::vector<Impl::WFBoxBlock> ib = BuildBoxBlocks(bi_list, d->layout);
 			if (!vb.empty())
 			{
 				w.pyr_v[t] = d->TryAllocInit<Impl::WFBoxBlock>(vb.size(), vb.data());
@@ -1400,7 +1400,7 @@ bool GPU_Backend_HIP::PrepareWavefront(const GPU_WavefrontPlan& plan)
 		}
 		if (!plan.pyramids.empty())
 		{
-			std::vector<Impl::WFBoxBlock> cb = BuildBoxBlocks(plan.pyramids, d->dim.nx, d->dim.ny, d->dim.nz);
+			std::vector<Impl::WFBoxBlock> cb = BuildBoxBlocks(plan.pyramids, d->layout);
 			if (!cb.empty())
 			{
 				w.pyr_copy = d->TryAllocInit<Impl::WFBoxBlock>(cb.size(), cb.data());
@@ -1529,7 +1529,7 @@ void GPU_Backend_HIP::WavefrontStep(unsigned int k)
 {
 	if (k==1)
 	{
-		const bool a32 = 3*d->numCells <= UINT32_MAX;
+		const bool a32 = 3*d->sNDev <= UINT32_MAX;
 		if (d->cm_index16)
 			a32 ? HIP_LaunchWF1<uint16_t, uint32_t>(d) : HIP_LaunchWF1<uint16_t, uint64_t>(d);
 		else
