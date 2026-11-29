@@ -29,12 +29,13 @@
 #include <vector>
 
 #include "gpu_backend_metal.h"
+#include "FDTD/gpu_layout.h"
 #include "FDTD/kernels/cell_update.h"
 
-//! Grid size (number of mesh lines)
+//! Device grid size (permuted extents and padded fast-axis row stride)
 struct Metal_GridDim
 {
-	uint32_t nx, ny, nz;
+	uint32_t nx, ny, nz, stride_z;
 };
 
 //! Device, work stream and kernels, shared by the backends of all grids of a simulation (see NewSubGridBackend())
@@ -77,8 +78,10 @@ struct GPU_Backend_Metal::Impl
 	std::shared_ptr<Metal_Context> ctx;   //!< shared with the sub-grid backends: one queue, so all grids run in order
 	id<MTLDevice> device;
 
+	GPU_DeviceLayout layout;
 	Metal_GridDim dim;
-	size_t numCells;    //!< nx*ny*nz, the field buffers hold 3*numCells values
+	size_t numCells;    //!< physical nodes = physN[0]*physN[1]*physN[2]
+	size_t sNDev;       //!< padded device nodes per component = devN[0]*devN[1]*strideF
 
 	id<MTLBuffer> volt, curr;
 	//! The main updates on the cell model (see Init()): per field the node index (16 or 32 bit) and the kernel arguments
@@ -92,6 +95,11 @@ struct GPU_Backend_Metal::Impl
 	size_t base_mem_bytes = 0;
 	CM_Field cm_field[2];
 
+	struct CopyFieldsParams
+	{
+		uint32_t nx, ny, nz, stride_z;
+		uint32_t pi0, pi1, pi2, _pad;
+	};
 	struct WFTile
 	{
 		uint32_t xs, ys, zs;
@@ -104,20 +112,20 @@ struct GPU_Backend_Metal::Impl
 	};
 	struct WFParams
 	{
-		uint32_t nx, ny, nz;
+		uint32_t nx, ny, nz, stride_z;
 		uint32_t XC, num_tiles;
 		uint32_t TZ, TY;
 	};
 	struct WFClassifyParams
 	{
-		uint32_t nx, ny, nz;
+		uint32_t nx, ny, nz, stride_z;
 		uint32_t WZ, WY, XC;
 		uint32_t nz_t, ny_t, nx_t;
 	};
 	struct WFCopyParams
 	{
-		uint32_t nx, ny, nz;
-		uint32_t count;
+		uint32_t nx, ny, nz, stride_z;
+		uint32_t count, _pad;
 		uint64_t v_ns, i_ns;
 		uint32_t v_sf, i_sf;
 		uint32_t has_vstate, has_istate;

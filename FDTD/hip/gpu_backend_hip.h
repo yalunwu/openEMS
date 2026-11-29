@@ -95,7 +95,7 @@ protected:
 	GPU_Backend_HIP(Impl* impl);
 
 	//! The grid dimensions and the device fields (all zero), the first part of Init()
-	bool InitFields(const Operator* op);
+	bool InitFields(const Operator* op, const struct GPU_DeviceLayout& layout);
 
 	Impl* d;
 };

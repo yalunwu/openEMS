@@ -21,10 +21,10 @@
 // shared code hold device pointers (MTLBuffer.gpuAddress); a kernel copies them from the constant
 // buffer into its own memory before calling their functions. The node indices are 64 bit.
 
-//! The grid of a kernel: the lines
+//! The grid of a kernel: device extents and padded fast-axis row stride
 struct CM_Grid
 {
-	uint nx, ny, nz;
+	uint nx, ny, nz, stride_z;
 };
 
 #define CM_UPDATE_KERNEL(name, update, Index) \
@@ -36,7 +36,7 @@ kernel void name(device float* X [[buffer(0)]], device const float* Y [[buffer(1
 	if ((z>=B.z1) || (y>=B.y1)) \
 		return; \
 	const CM_Field F = field; \
-	update<Index>(X, Y, index, F, G.nx, G.ny, G.nz, B.x0 + gid.z, y, z); \
+	update<Index>(X, Y, index, F, G.nx, G.ny, G.nz, G.stride_z, B.x0 + gid.z, y, z); \
 }
 
 CM_UPDATE_KERNEL(cm_voltages16, cm_update_voltages, ushort)
@@ -71,16 +71,29 @@ kernel void name##_serial(constant Op& op [[buffer(0)]], constant ulong2& r [[bu
 #define CM_OP_KERNELS(kind, Op, name) CM_POINT_KERNELS(name, Op)
 CM_POINT_OPS(CM_OP_KERNELS)
 
-//! A copy of the fields for a snapshot (GPU_Backend_Metal::SnapshotFields()): a thread per value, the grid (z, y, n*nx + x)
+struct CopyFieldsParams
+{
+	uint nx, ny, nz, stride_z;
+	uint pi0, pi1, pi2, _pad;
+};
+
+//! A copy of the fields for a snapshot (GPU_Backend_Metal::SnapshotFields()): unpads fast-axis rows and maps
+//! device components back to physical component order in LayoutName(); grid is (nz, ny, 3*nx)
 kernel void copy_fields(const device float* volt [[buffer(0)]], const device float* curr [[buffer(1)]],
                         device float* snap_volt [[buffer(2)]], device float* snap_curr [[buffer(3)]],
-                        constant CM_Grid& G [[buffer(4)]], uint3 gid [[thread_position_in_grid]])
+                        constant CopyFieldsParams& G [[buffer(4)]], uint3 gid [[thread_position_in_grid]])
 {
 	if ((gid.x>=G.nz) || (gid.y>=G.ny))
 		return;
-	const ulong i = ((ulong)gid.z*G.ny + gid.y)*G.nz + gid.x;
-	snap_volt[i] = volt[i];
-	snap_curr[i] = curr[i];
+	const uint cd = gid.z / G.nx;
+	const uint x = gid.z - cd*G.nx;
+	const uint cp = (cd==0u) ? G.pi0 : ((cd==1u) ? G.pi1 : G.pi2);
+	const ulong sN_dev = (ulong)G.nx*G.ny*G.stride_z;
+	const ulong sN_phys = (ulong)G.nx*G.ny*G.nz;
+	const ulong src = (ulong)cd*sN_dev + ((ulong)x*G.ny + gid.y)*G.stride_z + gid.x;
+	const ulong dst = (ulong)cp*sN_phys + ((ulong)x*G.ny + gid.y)*G.nz + gid.x;
+	snap_volt[dst] = volt[src];
+	snap_curr[dst] = curr[src];
 }
 
 //! The field energy: the squared voltages and currents of the nodes below L (the lines of the fields N), summed along x in
@@ -91,11 +104,11 @@ kernel void energy_lines(const device float* volt [[buffer(0)]], const device fl
 	const uint z = gid.x, y = gid.y;
 	if ((z>=L.nz) || (y>=L.ny))
 		return;
-	const ulong sn = (ulong)N.nx*N.ny*N.nz;
+	const ulong sn = (ulong)N.nx*N.ny*N.stride_z;
 	float E = 0, H = 0;
 	for (uint x=0; x<L.nx; ++x)
 	{
-		const ulong i = ((ulong)x*N.ny + y)*N.nz + z;
+		const ulong i = ((ulong)x*N.ny + y)*N.stride_z + z;
 		E += volt[i]*volt[i];
 		E += volt[sn+i]*volt[sn+i];
 		E += volt[2*sn+i]*volt[2*sn+i];
@@ -123,22 +136,22 @@ struct WF_BoxBlock
 
 struct WF_Params
 {
-	uint nx, ny, nz;
+	uint nx, ny, nz, stride_z;
 	uint XC, num_tiles;
 	uint TZ, TY;
 };
 
 struct WF_ClassifyParams
 {
-	uint nx, ny, nz;
+	uint nx, ny, nz, stride_z;
 	uint WZ, WY, XC;
 	uint nz_t, ny_t, nx_t;
 };
 
 struct WF_CopyParams
 {
-	uint nx, ny, nz;
-	uint count;
+	uint nx, ny, nz, stride_z;
+	uint count, _pad;
 	ulong v_ns, i_ns;
 	uint v_sf, i_sf;
 	uint has_vstate, has_istate;
@@ -214,7 +227,7 @@ inline void wf2_stateless_body(device const float* Vin, device const float* Iin,
 	const bool in_v2 = in_v1 && (tx>=1u) && (tx + 1u < TZ) && (ty>=1u) && (ty + 1u < TY);
 	const bool in_i2 = in_v2 && (tx + 2u < TZ) && (ty + 2u < TY);
 
-	const ulong sy = (ulong)P.nz;
+	const ulong sy = (ulong)P.stride_z;
 	const ulong sx = (ulong)P.ny*sy;
 	const ulong sN = (ulong)P.nx*sx;
 	const ulong dy = (y>0) ? sy : 0ul;
@@ -423,7 +436,7 @@ inline void wf2_stateful_body(device const float* Vin, device const float* Iin,
 	const bool in_v2 = in_v1 && (tx>=1u) && (tx + 1u < TZ) && (ty>=1u) && (ty + 1u < TY);
 	const bool in_i2 = in_v2 && (tx + 2u < TZ) && (ty + 2u < TY);
 
-	const ulong sy = (ulong)P.nz;
+	const ulong sy = (ulong)P.stride_z;
 	const ulong sx = (ulong)P.ny*sy;
 	const ulong sN = (ulong)P.nx*sx;
 	const ulong dy = (y>0) ? sy : 0ul;
@@ -629,7 +642,7 @@ inline void wf1_fused_body(device const float* Vin, device const float* Iin,
 	const uint xs = tg_id.z*P.XC, xe = min(xs + P.XC, P.nx);
 	const bool in_grid = (z<P.nz) && (y<P.ny);
 	const bool owner = in_grid && (tz + 1u < TZ) && (ty + 1u < TY);
-	const ulong sy = P.nz, sx = (ulong)P.ny*sy, sN = (ulong)P.nx*sx;
+	const ulong sy = P.stride_z, sx = (ulong)P.ny*sy, sN = (ulong)P.nx*sx;
 	const uint sc = TY*TZ;
 	threadgroup float* s = sV + ty*TZ + tz;
 
@@ -637,7 +650,7 @@ inline void wf1_fused_body(device const float* Vin, device const float* Iin,
 	if (in_grid && (xs<P.nx))
 	{
 		const bool own = owner && (xs<xe);
-		cm_voltage_values<Index>(Vin, Iin, iv, FV, P.nx, P.ny, P.nz, xs, y, z, v0, v1, v2, own, vstate_out);
+		cm_voltage_values<Index>(Vin, Iin, iv, FV, P.nx, P.ny, P.nz, P.stride_z, xs, y, z, v0, v1, v2, own, vstate_out);
 		if (own)
 		{
 			const ulong i = (ulong)xs*sx + (ulong)y*sy + z;
@@ -652,7 +665,7 @@ inline void wf1_fused_body(device const float* Vin, device const float* Iin,
 		if (in_grid && (x + 1u < P.nx))
 		{
 			const bool own = owner && (x + 1u < xe);
-			cm_voltage_values<Index>(Vin, Iin, iv, FV, P.nx, P.ny, P.nz, x + 1u, y, z, v0, v1, v2, own, vstate_out);
+			cm_voltage_values<Index>(Vin, Iin, iv, FV, P.nx, P.ny, P.nz, P.stride_z, x + 1u, y, z, v0, v1, v2, own, vstate_out);
 			if (own)
 			{
 				const ulong i = (ulong)(x + 1u)*sx + (ulong)y*sy + z;
@@ -726,7 +739,7 @@ kernel void name(device const Index* iv [[buffer(0)]], device const Index* ii [[
 	const uint y0 = (ys>1u) ? (ys - 1u) : 0u; \
 	const uint z0 = (zs>1u) ? (zs - 1u) : 0u; \
 	const uint x1 = min(C.nx, xe + 2u), y1 = min(C.ny, ye + 2u), z1 = min(C.nz, ze + 2u); \
-	const ulong sx = (ulong)C.ny*C.nz, sy = (ulong)C.nz; \
+	const ulong sx = (ulong)C.ny*C.stride_z, sy = (ulong)C.stride_z; \
 	const ulong ref_idx = (ulong)x0*sx + (ulong)y0*sy + z0; \
 	const uint ref_v = (uint)iv[ref_idx], ref_i = (uint)ii[ref_idx]; \
 	threadgroup atomic_uint s_stateful, s_nu; \
@@ -791,7 +804,7 @@ kernel void name(device float* X [[buffer(0)]], device const float* Y [[buffer(1
 	const uint z = b.z0 + ltid.x, y = b.y0 + ltid.y; \
 	if ((z>=b.z1) || (y>=b.y1)) return; \
 	const CM_Field F = field; \
-	update<Index>(X, Y, index, F, G.nx, G.ny, G.nz, b.x, y, z); \
+	update<Index>(X, Y, index, F, G.nx, G.ny, G.nz, G.stride_z, b.x, y, z); \
 }
 
 CM_BOXES_KERNEL(cm_voltages_boxes16, cm_update_voltages, ushort)
@@ -810,8 +823,8 @@ kernel void cm_copy_boxes(device const float* Vin [[buffer(0)]], device const fl
 	const WF_BoxBlock b = blocks[tg_id.x];
 	const uint z = b.z0 + ltid.x, y = b.y0 + ltid.y;
 	if ((z>=b.z1) || (y>=b.y1)) return;
-	const ulong sN = (ulong)P.nx*P.ny*P.nz;
-	const ulong i = ((ulong)b.x*P.ny + y)*P.nz + z;
+	const ulong sN = (ulong)P.nx*P.ny*P.stride_z;
+	const ulong i = ((ulong)b.x*P.ny + y)*P.stride_z + z;
 	Vout[i] = Vin[i]; Vout[sN + i] = Vin[sN + i]; Vout[2ul*sN + i] = Vin[2ul*sN + i];
 	Iout[i] = Iin[i]; Iout[sN + i] = Iin[sN + i]; Iout[2ul*sN + i] = Iin[2ul*sN + i];
 	if (P.has_vstate && fV.slot)

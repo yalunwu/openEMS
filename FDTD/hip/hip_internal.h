@@ -22,6 +22,7 @@
 
 #include <hip/hip_runtime.h>
 #include "FDTD/kernels/cell_update.h"
+#include "FDTD/gpu_layout.h"
 
 #include <algorithm>
 #include <memory>
@@ -31,18 +32,21 @@
 
 #include "gpu_backend_hip.h"
 
-//! Grid size (number of mesh lines) as passed to the kernels
+//! Grid size and padded cyclic layout as passed to the kernels
 struct HIP_GridDim
 {
-	unsigned int nx, ny, nz;
+	unsigned int nx, ny, nz;     //!< device extents (N_S, N_M, N_F)
+	unsigned int stride_z;       //!< padded fast-axis row stride (>= nz)
+	uint64_t phys_s[3];          //!< physical axis strides in device node space
+	uint8_t inv_pi[3];           //!< physical component -> device component
 };
 
-//! The fields use the ArrayNIJK layout of the host:
-//! index(n,x,y,z) = n*nx*ny*nz + x*ny*nz + y*nz + z
+//! Map physical (n, x, y, z) to padded cyclic device flat index
 template<typename I = size_t>
 __device__ __forceinline__ I nijk(const HIP_GridDim& N, unsigned int n, unsigned int x, unsigned int y, unsigned int z)
 {
-	return (((I)n*N.nx + x)*N.ny + y)*N.nz + z;
+	const I sN = (I)N.nx*N.ny*N.stride_z;
+	return (I)N.inv_pi[n]*sN + (I)x*N.phys_s[0] + (I)y*N.phys_s[1] + (I)z*N.phys_s[2];
 }
 
 //! The raw values of a dump on the device, see Engine_GatherRegion: value e of component n is
@@ -91,8 +95,10 @@ struct GPU_Backend_HIP::Impl
 {
 	std::shared_ptr<HIP_Context> ctx;
 
+	GPU_DeviceLayout layout;
 	HIP_GridDim dim;
-	size_t numCells;    //!< nx*ny*nz, the field buffers hold 3*numCells values
+	size_t numCells;    //!< physical nx*ny*nz
+	size_t sNDev;       //!< padded device nodes per component (devN[0]*devN[1]*strideF); field buffers hold 3*sNDev values
 	unsigned int max_grid_z = 65535;   //!< the most blocks of a launch along z (x lines of the main updates)
 
 	float *volt, *curr;
