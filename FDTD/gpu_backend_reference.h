@@ -81,16 +81,17 @@ protected:
 	void Update(bool voltages, const Engine_Box& box);
 
 	unsigned int numLines[3];
+	GPU_DeviceLayout m_Layout;
 
-	// "device" memory, never handed to the engine (no GetShared())
-	ArrayLib::ArrayNIJK<FDTD_FLOAT> m_volt;
-	ArrayLib::ArrayNIJK<FDTD_FLOAT> m_curr;
-	ArrayLib::ArrayNIJK<FDTD_FLOAT> m_wfVolt;
-	ArrayLib::ArrayNIJK<FDTD_FLOAT> m_wfCurr;
-	ArrayLib::ArrayNIJK<FDTD_FLOAT>* m_Volt = NULL;
-	ArrayLib::ArrayNIJK<FDTD_FLOAT>* m_Curr = NULL;
-	ArrayLib::ArrayNIJK<FDTD_FLOAT>* m_WFVolt = NULL;
-	ArrayLib::ArrayNIJK<FDTD_FLOAT>* m_WFCurr = NULL;
+	// "device" memory (permuted + padded), never handed to the engine (no GetShared())
+	std::vector<FDTD_FLOAT> m_volt;
+	std::vector<FDTD_FLOAT> m_curr;
+	std::vector<FDTD_FLOAT> m_wfVolt;
+	std::vector<FDTD_FLOAT> m_wfCurr;
+	std::vector<FDTD_FLOAT>* m_Volt = NULL;
+	std::vector<FDTD_FLOAT>* m_Curr = NULL;
+	std::vector<FDTD_FLOAT>* m_WFVolt = NULL;
+	std::vector<FDTD_FLOAT>* m_WFCurr = NULL;
 	std::unique_ptr<GPU_CellModel> m_Model;
 	std::vector<float> m_State[2];     //!< the state of the UPML and dispersive nodes, see CM_Field
 	std::vector<float> m_WFState[2];   //!< second state buffers for wavefront

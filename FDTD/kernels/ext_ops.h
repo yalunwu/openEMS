@@ -185,12 +185,13 @@ struct Op_Cylinder
 	CM_GLOBAL const float* vv_R0;
 	CM_GLOBAL const float* vi_R0;
 	uint32_t ny, nz;      //!< the lines along alpha and z
+	uint32_t stride_z;    //!< padded fast stride along z (>= nz)
 	uint32_t z0, nzr;     //!< mode 2/3: the first z and the z of a point (n = r*nzr + z - z0)
 	uint32_t r0;          //!< mode 2/3: the first r
-	uint64_t N;           //!< nodes
+	uint64_t N;           //!< padded nodes per component
 	int32_t mode;
 
-	CM_FN uint64_t Node(uint64_t r, uint64_t a, uint64_t z) const {return (r*ny + a)*nz + z;}
+	CM_FN uint64_t Node(uint64_t r, uint64_t a, uint64_t z) const {return (r*ny + a)*stride_z + z;}
 
 	CM_FN void operator()(uint64_t n) const
 	{
@@ -243,11 +244,12 @@ struct Op_MultiGrid
 	CM_GLOBAL const float* w_2p;
 	CM_GLOBAL const float* w_2pp;
 	uint32_t nb[3], ns[3];   //!< the lines of the base and the sub-grid
+	uint32_t sbz, ssz;       //!< padded z stride of base and sub-grid
 	uint32_t r0;
 	int32_t mode;
 
-	CM_FN uint64_t B(uint32_t n, uint64_t r, uint64_t a, uint64_t z) const {return (((uint64_t)n*nb[0] + r)*nb[1] + a)*nb[2] + z;}
-	CM_FN uint64_t S(uint32_t n, uint64_t r, uint64_t a, uint64_t z) const {return (((uint64_t)n*ns[0] + r)*ns[1] + a)*ns[2] + z;}
+	CM_FN uint64_t B(uint32_t n, uint64_t r, uint64_t a, uint64_t z) const {return (((uint64_t)n*nb[0] + r)*nb[1] + a)*sbz + z;}
+	CM_FN uint64_t S(uint32_t n, uint64_t r, uint64_t a, uint64_t z) const {return (((uint64_t)n*ns[0] + r)*ns[1] + a)*ssz + z;}
 
 	CM_FN void operator()(uint64_t i) const
 	{

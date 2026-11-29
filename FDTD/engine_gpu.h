@@ -20,6 +20,7 @@
 
 #include "engine.h"
 #include "gpu_backend.h"
+#include "gpu_layout.h"
 #include "engine_plan.h"
 
 #include <functional>
@@ -152,6 +153,8 @@ public:
 
 	//! The device backend holding the fields
 	GPU_Backend* GetBackend() const {return m_Backend;}
+	//! The device axis permutation and fast-axis row padding chosen at Init()
+	const GPU_DeviceLayout& GetDeviceLayout() const {return m_DevLayout;}
 
 	//! Sums of the squared voltages and currents on the device (see GPU_Backend::CalcFastEnergy()); false if it has none
 	virtual bool CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy) const;
@@ -188,10 +191,14 @@ public:
 
 protected:
 	Engine_GPU(const Operator* op, GPU_Backend* backend, GPU_Backend* parent);
+	virtual std::string GetFieldLayout() const {return m_DevLayout.LayoutName();}
+	void ChooseLayout(const class CellModel& model);
 
 	GPU_Backend* m_ParentBackend;
 	GPU_Backend* m_Backend;
-	bool m_SharedMemory; //!< the host mirror is the device memory
+	GPU_DeviceLayout m_DevLayout;
+	bool m_SharedMemory; //!< the device shares memory with the host (GetShared() non-NULL)
+	bool m_DirectSharedView; //!< volt_ptr/curr_ptr directly view device memory (identity unpadded shared memory)
 	bool m_SnapshotsUsed; //!< SnapshotFields() succeeded once
 	std::vector<Engine_GatherRegion> m_SnapshotGather[2]; //!< raw values of the snapshots: from the voltages, the currents (see AddSnapshotGather())
 	size_t m_SnapshotGatherSize[2];                     //!< their number of raw values
