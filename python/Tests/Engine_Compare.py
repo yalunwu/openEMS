@@ -777,8 +777,10 @@ cases = [('excitation',             case_excitation),
          ('wavefront_edges',        case_wavefront_edges)]
 
 # environment of a case: the frequency domain dumps of dumps_snapshot without device sums,
-# summed on the host from the snapshots
-CASE_ENV = {'dumps_snapshot_host_dft': {'OPENEMS_GPU_DUMPS': 'snapshot'}}
+# summed on the host from the snapshots; absorber_x pins fast axis z so the absorber normal (x)
+# stays on the split axis and exercises the GPU temporal-blocking refusal check
+CASE_ENV = {'dumps_snapshot_host_dft': {'OPENEMS_GPU_DUMPS': 'snapshot'},
+            'absorber_x': {'OPENEMS_GPU_FAST_AXIS': 'z'}}
 
 DEVICE_RTOL = 1e-4
 # the reference backend against the CPU engine: the coefficients in float per node (CM_FACTOR)
