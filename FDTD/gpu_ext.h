@@ -22,6 +22,7 @@
 #include <cstdint>
 
 #include "gpu_backend.h"
+#include "gpu_layout.h"
 #include "engine_plan.h"
 #include "engine_subgrid.h"
 
@@ -33,15 +34,15 @@ class Engine_GPU;
   One class per engine extension, written once: it builds its point lists
   from the operator extension, uploads them with GPU_Backend::DeviceAlloc() and
   runs its per-point operations (kernels/ext_ops.h) with
-  GPU_Backend::RunPoints(). The points are sorted along x, so that the box of
-  a hook (a tile of the temporal blocking, or the whole domain) is a range of
-  them, filtered along y and z on the device where the box cuts those
-  (GPU_PointList::Run()).
+  GPU_Backend::RunPoints(). The points are sorted along the device split axis,
+  so that the box of a hook (a tile of the temporal blocking, or the whole domain)
+  is a range of them, filtered along the mid and fast axes on the device where
+  the box cuts those (GPU_PointList::Run()).
 
   Returns NULL for an engine extension it has no device implementation of:
   Engine_GPU refuses the model then (every extension needs one).
   */
-GPU_Extension* GPU_CreateExtension(Engine_Extension* eng_ext, GPU_Backend* backend, const unsigned int numLines[3]);
+GPU_Extension* GPU_CreateExtension(Engine_Extension* eng_ext, GPU_Backend* backend, const GPU_DeviceLayout& layout);
 
 //! The coupling of two GPU engines, a cylindrical multi-grid level and its sub-grid (Engine_SubGridCoupling), on the device: as SubGrid_Coupling_Basic
 /*!
@@ -71,21 +72,22 @@ protected:
 	GPU_Backend* m_Sub;
 	unsigned int m_SplitPos;
 	unsigned int m_BaseLines[3], m_SubLines[3];
+	unsigned int m_BaseStrideZ, m_SubStrideZ;
 	Weights m_Volt, m_Curr;
 };
 
-//! Points of a device extension sorted along x (stable: points at one x keep their order), and the points a box covers
+//! Points of a device extension sorted along the device split axis (stable: points at one split line keep their order), and the points a box covers
 class GPU_PointList
 {
 public:
-	//! The points at the flat ArrayNIJK indices (or the nodes) \a flat on a mesh of \a numLines, sorted by x; Order() gives the original index of each sorted point
+	//! The points at the unpadded physical node indices (x*ny + y)*nz + z in \a physNodes under \a layout, sorted by split axis; Order() gives the original index of each sorted point
 	/*!
-	  Their y and z go to the device of \a b, for the boxes cut along y or z.
+	  Their mid and fast coordinates go to the device of \a b, for the boxes cut along those axes.
 	  */
-	void Init(GPU_Backend* b, const unsigned int numLines[3], const std::vector<uint64_t>& flat);
+	void Init(GPU_Backend* b, const GPU_DeviceLayout& layout, const std::vector<uint64_t>& physNodes);
 	size_t Size() const {return m_Order.size();}
 	const std::vector<size_t>& Order() const {return m_Order;}
-	//! Run the point operation \a op of type \a kind (GPU_Backend::RunPoints()) for the sorted points in \a box: their range along x, filtered along y and z if the box cuts those
+	//! Run the point operation \a op of type \a kind (GPU_Backend::RunPoints()) for the sorted points in \a box: their range along split, filtered along mid and fast if the box cuts those
 	void Run(GPU_PointOp kind, const void* op, const Engine_Box& box, bool serial) const;
 
 	//! The values \a v of the points in the sorted order
@@ -101,9 +103,9 @@ public:
 protected:
 	GPU_Backend* m_B = NULL;
 	std::vector<size_t> m_Order;
-	std::vector<unsigned int> m_X;   //!< x of the sorted points
-	unsigned int m_Lines[3] = {0, 0, 0};
-	const uint32_t* m_YZ = NULL;   //!< on the device: y and z of the sorted points
+	std::vector<unsigned int> m_S;   //!< split-axis coordinate of the sorted points
+	GPU_DeviceLayout m_Layout;
+	const uint32_t* m_MF = NULL;     //!< on the device: mid and fast coordinates of the sorted points
 };
 
 #endif // GPU_EXT_H

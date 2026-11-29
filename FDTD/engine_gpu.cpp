@@ -27,9 +27,11 @@
 #include "gpu_ext.h"
 #include "gpu_backend.h"
 #include "engine_subgrid.h"
+#include "operator_cylinder.h"
 #include "extensions/engine_extension.h"
 #include "extensions/engine_ext_absorbing_bc.h"
 #include "extensions/engine_ext_cylinder.h"
+#include "extensions/operator_ext_cylinder.h"
 #include "extensions/operator_extension.h"
 
 using std::cout;
@@ -60,7 +62,9 @@ Engine_GPU::Engine_GPU(const Operator* op, GPU_Backend* backend, GPU_Backend* pa
 	m_type = GPU;
 	// ours from here on, Reset() frees it even if Init() fails
 	m_Backend = backend;
+	m_DevLayout = GPU_DeviceLayout::Make(numLines, 2, numLines[2]);
 	m_SharedMemory = false;
+	m_DirectSharedView = false;
 	m_SnapshotsUsed = false;
 	m_SnapshotGatherSet = false;
 	m_SnapshotGatherSize[0] = m_SnapshotGatherSize[1] = 0;
@@ -74,6 +78,71 @@ Engine_GPU::Engine_GPU(const Operator* op, GPU_Backend* backend, GPU_Backend* pa
 Engine_GPU::~Engine_GPU()
 {
 	Reset();
+}
+
+void Engine_GPU::ChooseLayout(const CellModel& model)
+{
+	bool cylindrical = (m_ParentBackend != NULL) || (dynamic_cast<const Operator_Cylinder*>(Op) != NULL);
+	for (size_t n=0; !cylindrical && (n<Op->GetNumberOfExtentions()); ++n)
+		if (dynamic_cast<const Operator_Ext_Cylinder*>(Op->GetExtension(n)))
+			cylindrical = true;
+
+	int fast = 2;
+	if (!cylindrical)
+	{
+		const char* env = getenv("OPENEMS_GPU_FAST_AXIS");
+		if (env && env[0] && (std::string(env)!="auto"))
+		{
+			if ((env[1]=='\0') && (env[0]>='x') && (env[0]<='z'))
+				fast = env[0] - 'x';
+			else
+				throw std::invalid_argument("Engine_GPU: OPENEMS_GPU_FAST_AXIS must be x, y, z or auto");
+		}
+		else
+		{
+			// Find the thinnest axis; for planar / layered slabs (both lateral axes >= 1.5x thin),
+			// placing the thin axis on S (the wavefront march axis) via fast = (thin + 2) % 3 puts
+			// every threadblock on a single constant-layer plane at each march step, avoiding both
+			// stackup warp divergence and intra-block barrier stalls, while keeping both long axes
+			// on (M, F) with minimal tile-remainder waste.
+			int thin = 0;
+			if (numLines[1] < numLines[thin]) thin = 1;
+			if (numLines[2] < numLines[thin]) thin = 2;
+			const int a1 = (thin + 1) % 3;
+			const int a2 = (thin + 2) % 3;
+			const bool planarSlab = (std::min(numLines[a1], numLines[a2])*2u >= 3u*numLines[thin])
+			                     && (numLines[a2] >= 64u);
+			const int rec = model.RecommendFastAxis();
+			if (planarSlab)
+				fast = a2;
+			else if ((rec!=2) && (numLines[rec] >= 64u) && (numLines[rec]*4u >= 3u*numLines[2]))
+				fast = rec;
+		}
+	}
+
+	int padMode = 0;   // unpadded by default: zero VRAM overhead (preserves wavefront K=2 headroom on 100M+ grids)
+	if (const char* env = getenv("OPENEMS_GPU_ROW_PAD"))
+	{
+		if (env[0]!='\0')
+		{
+			const std::string s(env);
+			if (s=="auto")
+				padMode = -1;
+			else if (s=="anticamp")
+				padMode = -2;
+			else if (s=="0")
+				padMode = 0;
+			else if ((s=="8") || (s=="16") || (s=="32") || (s=="64"))
+				padMode = atoi(env);
+			else
+				throw std::invalid_argument("Engine_GPU: OPENEMS_GPU_ROW_PAD must be 0, 8, 16, 32, 64, auto or anticamp");
+		}
+	}
+	const unsigned int strideF = GPU_DeviceLayout::ComputeFastStride(numLines[fast], padMode);
+	m_DevLayout = GPU_DeviceLayout::Make(numLines, fast, strideF);
+	if ((g_settings.GetVerboseLevel()>0) && !m_DevLayout.IsIdentityUnpadded())
+		cout << "Engine_GPU: device layout " << m_DevLayout.LayoutName() << " (fast axis " << (char)('x'+m_DevLayout.fast)
+		     << ", row stride " << m_DevLayout.strideF << " for " << m_DevLayout.devN[2] << " lines)" << endl;
 }
 
 void Engine_GPU::Init()
@@ -92,13 +161,14 @@ void Engine_GPU::Init()
 		if (m_DumpPath)
 			cout << "Engine_GPU: OPENEMS_GPU_DUMPS=" << path << ": field dumps " << (m_DumpPath==1 ? "without device sums" : "on the host") << endl;
 	}
-	// the cell model of the CPU engine along z (the ArrayNIJK layout); its fused extensions
+	// the cell model built along the chosen cyclic device axes (F, S, M); its fused extensions
 	// (UPML, dispersive materials) are part of the main updates, their engine extensions go.
 	// The memory peak as in Engine_CPU::Init(): the operator's coefficients go once the model
 	// is built, the model is expanded and uploaded (and freed) before the host mirror comes
 	CellModel model(Op);
 	model.Analyse(true);
-	model.Build(2, 0, 1);
+	ChooseLayout(model);
+	model.Build(m_DevLayout.fast, m_DevLayout.split, m_DevLayout.mid);
 	if (Op->GetDebugFlags() & Operator::debugOperator)
 		model.Dump("cellmodel_dump");
 	if (m_ModelBuilt)
@@ -107,29 +177,31 @@ void Engine_GPU::Init()
 		m_ModelBuilt = nullptr;
 	}
 	{
-		const GPU_CellModel expanded(model, numLines);
+		const GPU_CellModel expanded(model, m_DevLayout);
 		m_NodeBytes = expanded.NodeBytes();
 		if (!m_Backend->Init(Op, expanded))
 			throw std::runtime_error("Engine_GPU::Init: GPU backend initialization failed");
 	}
-	// allocates the host mirror and creates the extensions
+	// allocates the host mirror (in m_DevLayout.LayoutName()) and creates the extensions
 	Engine::Init();
 	model.DropFused(m_Eng_exts);
 	model.FreeFused();
 
-	// with unified memory the host mirror is a view of the device fields
+	// with unified memory the host mirror is a direct view when layout is unpadded identity;
+	// when permuted/padded, GetVolt/GetCurr still read unified memory directly via m_DevLayout
 	m_SharedMemory = m_Backend->GetShared(false) && m_Backend->GetShared(true);
-	if (m_SharedMemory)
+	m_DirectSharedView = m_SharedMemory && m_DevLayout.IsIdentityUnpadded();
+	if (m_DirectSharedView)
 	{
-		volt_ptr->InitView("volt", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(false));
-		curr_ptr->InitView("curr", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(true));
+		volt_ptr->InitView("volt", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(false), m_DevLayout.LayoutName());
+		curr_ptr->InitView("curr", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(true), m_DevLayout.LayoutName());
 	}
 
 	// every extension on the device (a device implementation of each, gpu_ext.h): the fields stay there
 	std::string missing;
 	for (Engine_Extension* eng_ext : m_Eng_exts)
 	{
-		GPU_Extension* gpu_ext = GPU_CreateExtension(eng_ext, m_Backend, numLines);
+		GPU_Extension* gpu_ext = GPU_CreateExtension(eng_ext, m_Backend, m_DevLayout);
 		if (gpu_ext)
 			m_GPU_exts.push_back(gpu_ext);
 		else
@@ -195,7 +267,7 @@ void Engine_GPU::PrepareBlocking()
 	// the cache: those do not grow with the cross-section. Not along y with a cylinder (its hooks need the whole alpha
 	// axis, y; cutting z, the fast axis, instead was slower than whole planes, measured at 100 and 200 million cells)
 	// or a local absorber normal to y
-	const int S = 0, M = 1;
+	const int S = m_DevLayout.split, M = m_DevLayout.mid, F = m_DevLayout.fast;
 	bool cutM = true;
 	for (size_t n=0; n<m_Eng_exts.size(); ++n)
 		if (dynamic_cast<const Engine_Ext_Cylinder*>(m_Eng_exts[n]))
@@ -213,7 +285,7 @@ void Engine_GPU::PrepareBlocking()
 		if (const Engine_Ext_Absorbing_BC* abc = dynamic_cast<const Engine_Ext_Absorbing_BC*>(m_Eng_exts[n]))
 		{
 			if (abc->GetNormalAxis()==S)
-				why = "a local absorber normal to x";
+				why = std::string("a local absorber normal to ") + (char)('x'+S);
 			else if (abc->GetNormalAxis()==M)
 				cutM = false;
 		}
@@ -262,7 +334,7 @@ void Engine_GPU::PrepareBlocking()
 			else
 				cout << "Engine_GPU: last-level cache unknown, tiles for " << planeBudgets.front()/1048576.0 << " to " << planeBudgets.back()/1048576.0 << " MiB" << endl;
 		}
-		const double line = (double)numLines[2]*m_NodeBytes;   // along z, which every tile spans
+		const double line = (double)numLines[F]*m_NodeBytes;   // along fast axis, which every tile spans
 		auto add = [&](std::vector<Tile>& list, unsigned int wS, unsigned int wM) {
 			const unsigned int k = std::min(8u, (std::min(wS, wM)>0) ? (std::min(wS, wM)-1)/2 : 0);
 			const unsigned int count = Engine_BlockedPlan::TileCount(numLines[S], wS)*Engine_BlockedPlan::TileCount(numLines[M], wM);
@@ -271,7 +343,7 @@ void Engine_GPU::PrepareBlocking()
 			// prune tiny L2 tiles whose per-tile launch cannot saturate the device's compute units
 			if (cu>0)
 			{
-				const uint64_t blocks = (uint64_t)((numLines[2]+31u)/32u) * ((std::min(wM, numLines[M])+7u)/8u) * std::min(wS, numLines[S]);
+				const uint64_t blocks = (uint64_t)((numLines[F]+31u)/32u) * ((std::min(wM, numLines[M])+7u)/8u) * std::min(wS, numLines[S]);
 				if (blocks < (uint64_t)6*cu)
 					return;
 			}
@@ -314,7 +386,7 @@ void Engine_GPU::PrepareBlocking()
 	// (cache-independent so Windows AMD and Metal, where last-level cache size is unavailable, behave consistently)
 	const char* wfTileEnv = getenv("OPENEMS_GPU_WAVEFRONT_TILE");
 	const bool wfTileForced = wfTileEnv && (wfTileEnv[0]!='\0');
-	const uint64_t estWF2Tiles = (uint64_t)((numLines[0]+7u)/8u) * ((numLines[1]+10u)/11u) * ((numLines[2]+28u)/29u);
+	const uint64_t estWF2Tiles = (uint64_t)((numLines[S]+7u)/8u) * ((numLines[M]+10u)/11u) * ((numLines[F]+28u)/29u);
 	const unsigned int minCU = cu ? cu : 24u;
 	const bool tinyGrid = (wfEnv<0) && !wfTileForced && (estWF2Tiles < (uint64_t)2u*minCU);
 	// Wavefront is an automatic trial candidate on default runs (when neither TBLOCK nor FUSED=1 was explicitly requested)
@@ -556,9 +628,15 @@ void Engine_GPU::PrepareFused(const std::string& skip)
 	}
 	std::sort(late.begin(), late.end());
 	late.erase(std::unique(late.begin(), late.end()), late.end());
-	m_Fused = m_Backend->PrepareFused(late);
+	// Convert physical node indices to padded device node indices for cm_fused/cm_late_currents
+	std::vector<uint64_t> devLate;
+	devLate.reserve(late.size());
+	for (uint64_t n : late)
+		devLate.push_back(m_DevLayout.PhysNodeToDev(n));
+	std::sort(devLate.begin(), devLate.end());
+	m_Fused = m_Backend->PrepareFused(devLate);
 	if (m_Fused && (g_settings.GetVerboseLevel()>0))
-		cout << "Engine_GPU: fused step, " << late.size() << " late currents" << endl;
+		cout << "Engine_GPU: fused step, " << devLate.size() << " late currents" << endl;
 }
 
 static bool BoxInside(const Engine_Box& inner, const Engine_Box& outer)
@@ -981,16 +1059,16 @@ void Engine_GPU::Reset()
 
 void Engine_GPU::RefreshSharedView()
 {
-	if (!m_SharedMemory || !m_SharedViewDirty)
+	if (!m_DirectSharedView || !m_SharedViewDirty)
 		return;
-	volt_ptr->InitView("volt", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(false));
-	curr_ptr->InitView("curr", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(true));
+	volt_ptr->InitView("volt", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(false), m_DevLayout.LayoutName());
+	curr_ptr->InitView("curr", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(true), m_DevLayout.LayoutName());
 	m_SharedViewDirty = false;
 }
 
 void Engine_GPU::VoltagesToHost()
 {
-	if (m_SharedMemory)
+	if (m_DirectSharedView)
 	{
 		m_Backend->Synchronize();
 		RefreshSharedView();
@@ -1003,7 +1081,7 @@ void Engine_GPU::VoltagesToHost()
 
 void Engine_GPU::CurrentsToHost()
 {
-	if (m_SharedMemory)
+	if (m_DirectSharedView)
 	{
 		m_Backend->Synchronize();
 		RefreshSharedView();
@@ -1016,6 +1094,8 @@ void Engine_GPU::CurrentsToHost()
 
 FDTD_FLOAT Engine_GPU::GetVolt(unsigned int n, unsigned int x, unsigned int y, unsigned int z) const
 {
+	if (m_SharedMemory && !m_DirectSharedView)
+		return m_Backend->GetShared(false)[m_DevLayout.FlatIndex(n, x, y, z)];
 	if (m_StaleVolt.stale)
 		return ReadStale(false, n, x, y, z);
 	return Engine::GetVolt(n, x, y, z);
@@ -1023,12 +1103,14 @@ FDTD_FLOAT Engine_GPU::GetVolt(unsigned int n, unsigned int x, unsigned int y, u
 
 FDTD_FLOAT Engine_GPU::GetCurr(unsigned int n, unsigned int x, unsigned int y, unsigned int z) const
 {
+	if (m_SharedMemory && !m_DirectSharedView)
+		return m_Backend->GetShared(true)[m_DevLayout.FlatIndex(n, x, y, z)];
 	if (m_StaleCurr.stale)
 		return ReadStale(true, n, x, y, z);
 	return Engine::GetCurr(n, x, y, z);
 }
 
-// Reading a z-line takes about the latency of a transfer, the whole field (24 bytes
+// Reading a fast-axis line takes about the latency of a transfer, the whole field (24 bytes
 // per node) a lot longer. Probes read a few lines per batch, dumps all of them.
 static const size_t MAX_STALE_LINES = 256;
 
@@ -1036,16 +1118,21 @@ FDTD_FLOAT Engine_GPU::ReadStale(bool currents, unsigned int n, unsigned int x, 
 {
 	Engine_GPU* self = const_cast<Engine_GPU*>(this);   // the host mirror is a cache of the device fields
 	StaleField& field = currents ? m_StaleCurr : m_StaleVolt;
-	const size_t key = ((size_t)n*numLines[0] + x)*numLines[1] + y;
+	const unsigned int pos[3] = {x, y, z};
+	const GPU_DeviceLayout& L = m_DevLayout;
+	const size_t key = ((size_t)n*L.devN[0] + pos[L.split])*L.devN[1] + pos[L.mid];
 	std::unordered_map<size_t, std::vector<FDTD_FLOAT>>::const_iterator it = field.lines.find(key);
 	if (it!=field.lines.end())
-		return it->second.at(z);
+		return it->second.at(pos[L.fast]);
 
 	if (!field.full_last_batch && (field.lines.size()<MAX_STALE_LINES))
 	{
-		std::vector<FDTD_FLOAT> line(numLines[2]);
-		m_Backend->DeviceDownload(line.data(), m_Backend->DeviceField(currents) + key*numLines[2], numLines[2]*sizeof(FDTD_FLOAT));
-		const FDTD_FLOAT value = line.at(z);
+		unsigned int lineStart[3] = {x, y, z};
+		lineStart[L.fast] = 0;
+		const uint64_t devOff = L.FlatIndex(n, lineStart[0], lineStart[1], lineStart[2]);
+		std::vector<FDTD_FLOAT> line(L.devN[2]);
+		m_Backend->DeviceDownload(line.data(), m_Backend->DeviceField(currents) + devOff, L.devN[2]*sizeof(FDTD_FLOAT));
+		const FDTD_FLOAT value = line.at(pos[L.fast]);
 		field.lines[key].swap(line);
 		return value;
 	}
@@ -1137,7 +1224,7 @@ int Engine_GPU::AddFieldDFT(bool h_field, const Engine_GatherRegion& region, uns
 
 void Engine_GPU::UpdateHostMirror()
 {
-	if (m_SharedMemory)
+	if (m_DirectSharedView)
 	{
 		if (m_SharedViewDirty)
 		{
@@ -1253,7 +1340,7 @@ void Engine_GPU::FinishBatch()
 		static_cast<Engine_GPU*>(m_SubGrid)->FinishBatch();
 		InterpolateFromSubGrid();
 	}
-	if (m_SharedMemory)
+	if (m_DirectSharedView)
 	{
 		// the host mirror is the device memory
 		VoltagesToHost();
@@ -1261,7 +1348,7 @@ void Engine_GPU::FinishBatch()
 	}
 	else
 	{
-		// read on demand, see GetVolt()
+		// read on demand (direct via GetShared() on permuted/padded unified memory, else ReadStale())
 		MarkStale(m_StaleVolt);
 		MarkStale(m_StaleCurr);
 		// IterateTS() returns with its timesteps done, as on the CPU, e.g. for the

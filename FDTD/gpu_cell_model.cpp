@@ -83,24 +83,27 @@ struct ComboHash
 };
 }
 
-GPU_CellModel::GPU_CellModel(const CellModel& model, const unsigned int lines[3])
+GPU_CellModel::GPU_CellModel(const CellModel& model, const GPU_DeviceLayout& devLayout)
+	: layout(devLayout)
 {
 	for (int a=0; a<3; ++a)
-		numLines[a] = lines[a];
-	const size_t nodes = (size_t)numLines[0]*numLines[1]*numLines[2];
-	const unsigned int nx = numLines[0], ny = numLines[1], nz = numLines[2];
+		numLines[a] = layout.physN[a];
+	const int S = layout.split, M = layout.mid, FA = layout.fast;
+	const unsigned int ns = layout.devN[0], nm = layout.devN[1], nf = layout.devN[2], sf = layout.strideF;
+	const size_t devNodes = (size_t)layout.sNDev;
 
 	for (int f=0; f<2; ++f)
 	{
 		Field& F = field[f];
-		// the global pole and profile offsets of each component
+		// the global pole and profile offsets of each device component (pi[n] is the physical component)
 		const CellModel_Component* comp[3];
 		uint32_t pole_base[3], prof_base[3];
 		for (int n=0; n<3; ++n)
 		{
-			const CellModel_Component& c = model.Component(f, n);
-			if (c.first.size()!=(size_t)nx*ny+1)
-				throw std::runtime_error("GPU_CellModel: the cell model is not built along z (split x, mid y)");
+			const int phys_n = layout.pi[n];
+			const CellModel_Component& c = model.Component(f, phys_n);
+			if (c.first.size()!=(size_t)ns*nm+1)
+				throw std::runtime_error("GPU_CellModel: the cell model does not match the device axis layout");
 			comp[n] = &c;
 			pole_base[n] = (uint32_t)F.poles.size();
 			for (const CellModel_Pole& p : c.poles)
@@ -108,34 +111,34 @@ GPU_CellModel::GPU_CellModel(const CellModel& model, const unsigned int lines[3]
 			prof_base[n] = (uint32_t)F.profile[0].size();
 			for (int q=0; q<5; ++q)
 				F.profile[q].insert(F.profile[q].end(), c.profile[q].begin(), c.profile[q].end());
-			const std::vector<double>& gx = model.G(f, n, 0);
-			const std::vector<double>& gy = model.G(f, n, 1);
-			F.gxy[n].resize((size_t)nx*ny);
-			for (unsigned int x=0; x<nx; ++x)
-				for (unsigned int y=0; y<ny; ++y)
-					F.gxy[n][(size_t)x*ny + y] = (float)(gx[x]*gy[y]);
-			const std::vector<double>& gz = model.G(f, n, 2);
-			F.gz[n].assign(gz.begin(), gz.end());
+			const std::vector<double>& gs = model.G(f, phys_n, S);
+			const std::vector<double>& gm = model.G(f, phys_n, M);
+			F.gxy[n].resize((size_t)ns*nm);
+			for (unsigned int s=0; s<ns; ++s)
+				for (unsigned int m=0; m<nm; ++m)
+					F.gxy[n][(size_t)s*nm + m] = (float)(gs[s]*gm[m]);
+			const std::vector<double>& gf = model.G(f, phys_n, FA);
+			F.gz[n].assign(gf.begin(), gf.end());
 		}
 		// the offsets of the combinations (CM_Comp::p0) are 32 bit with sign
 		if ((F.profile[0].size() > INT32_MAX) || (F.poles.size() > INT32_MAX))
 			throw std::length_error("GPU_CellModel: more than 2^31 cells of UPML profiles or dispersive poles in a field");
 
-		// per line, the segments along z on which none of the three components changes its run: one
+		// per line, the segments along the fast axis on which none of the three components changes its run: one
 		// combination each (no per node copy of the runs). The slots are numbered in node order.
 		std::unordered_map<ComboKey, uint32_t, ComboHash> ids;
 		std::vector<unsigned int> slot_floats;   // per combination
-		F.index.resize(nodes);
-		for (size_t line=0; line<(size_t)nx*ny; ++line)
+		F.index.assign(devNodes, 0);
+		for (size_t line=0; line<(size_t)ns*nm; ++line)
 		{
 			uint64_t r[3];
 			for (int n=0; n<3; ++n)
 				r[n] = comp[n]->first[line];
-			for (uint32_t z=0; z<nz; )
+			for (uint32_t z=0; z<nf; )
 			{
 				// the run of each component at z (or none), and where the segment ends
 				ComboKey key;
-				uint32_t z1 = nz;
+				uint32_t z1 = nf;
 				for (int n=0; n<3; ++n)
 				{
 					const CellModel_Component& c = *comp[n];
@@ -199,13 +202,13 @@ GPU_CellModel::GPU_CellModel(const CellModel& model, const unsigned int lines[3]
 					F.slotFloats = std::max(F.slotFloats, floats);
 				}
 
-				const size_t i0 = line*nz;
+				const size_t i0 = line*sf;
 				std::fill(F.index.begin() + i0 + z, F.index.begin() + i0 + z1, id);
 				if (slot_floats[id]>0)
 				{
 					// the per node slots, allocated with the first node that has state (none: no slot array)
 					if (F.slot.empty())
-						F.slot.assign(nodes, UINT32_MAX);
+						F.slot.assign(devNodes, UINT32_MAX);
 					// a slot of 32 bit per node (64 would cost 4 bytes more per node of the grid): UINT32_MAX is none
 					if (F.numSlots + (z1-z) > UINT32_MAX)
 						throw std::length_error("GPU_CellModel: more than 2^32-1 nodes with state (UPML, dispersive materials) in a field");
@@ -221,13 +224,14 @@ GPU_CellModel::GPU_CellModel(const CellModel& model, const unsigned int lines[3]
 double GPU_CellModel::NodeBytes() const
 {
 	const double nodes = (double)numLines[0]*numLines[1]*numLines[2];
-	double bytes = 6*sizeof(float);
+	const double pad = (layout.devN[2]>0) ? ((double)layout.strideF / (double)layout.devN[2]) : 1.0;
+	double bytes = 6*sizeof(float)*pad;
 	for (int f=0; f<2; ++f)
 	{
 		const Field& F = field[f];
-		bytes += Index16() ? sizeof(uint16_t) : sizeof(uint32_t);
+		bytes += (Index16() ? sizeof(uint16_t) : sizeof(uint32_t))*pad;
 		if (!F.slot.empty())
-			bytes += sizeof(uint32_t) + (double)F.numSlots*F.slotFloats*sizeof(float)/nodes;
+			bytes += sizeof(uint32_t)*pad + (double)F.numSlots*F.slotFloats*sizeof(float)/nodes;
 	}
 	return bytes;
 }

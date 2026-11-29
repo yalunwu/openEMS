@@ -51,21 +51,7 @@
 
 namespace
 {
-//! the flat ArrayNIJK index of component \a n at \a pos
-uint64_t FlatIndex(const unsigned int numLines[3], unsigned int n, unsigned int x, unsigned int y, unsigned int z)
-{
-	return (((uint64_t)n*numLines[0] + x)*numLines[1] + y)*numLines[2] + z;
-}
-
-//! the nodes (x*ny + y)*nz + z of flat ArrayNIJK indices
-void AddNodes(std::vector<uint64_t>& nodes, const std::vector<uint64_t>& flat, const unsigned int numLines[3])
-{
-	const uint64_t N = (uint64_t)numLines[0]*numLines[1]*numLines[2];
-	for (uint64_t f : flat)
-		nodes.push_back(f%N);
-}
-
-//! Collapse a set of node indices into axis-aligned 3D boxes (z-runs -> y-rectangles -> x-boxes)
+//! Collapse a set of unpadded physical node indices (x*ny + y)*nz + z into axis-aligned 3D boxes (z-runs -> y-rectangles -> x-boxes)
 void AddNodeBoxes(std::vector<Engine_Box>& boxes, std::vector<uint64_t> nodes, const unsigned int numLines[3])
 {
 	if (nodes.empty())
@@ -148,41 +134,43 @@ T* Upload(GPU_Backend* b, const std::vector<T>& v)
 }
 }
 
-void GPU_PointList::Init(GPU_Backend* b, const unsigned int numLines[3], const std::vector<uint64_t>& flat)
+void GPU_PointList::Init(GPU_Backend* b, const GPU_DeviceLayout& layout, const std::vector<uint64_t>& physNodes)
 {
 	m_B = b;
-	for (int a=0; a<3; ++a)
-		m_Lines[a] = numLines[a];
-	std::vector<uint64_t> nodes;
-	AddNodes(nodes, flat, numLines);
-	const uint64_t nyz = (uint64_t)numLines[1]*numLines[2];
-	std::vector<unsigned int> x(nodes.size());
-	for (size_t n=0; n<nodes.size(); ++n)
-		x[n] = (unsigned int)(nodes[n]/nyz);
-	m_Order.resize(nodes.size());
+	m_Layout = layout;
+	std::vector<unsigned int> s(physNodes.size());
+	for (size_t n=0; n<physNodes.size(); ++n)
+	{
+		unsigned int pos[3];
+		layout.DecodePhysNode(physNodes[n], pos);
+		s[n] = pos[layout.split];
+	}
+	m_Order.resize(physNodes.size());
 	std::iota(m_Order.begin(), m_Order.end(), 0);
-	std::stable_sort(m_Order.begin(), m_Order.end(), [&](size_t p, size_t q) {return x[p]<x[q];});
-	m_X.resize(nodes.size());
-	std::vector<uint32_t> yz(2*nodes.size());
+	std::stable_sort(m_Order.begin(), m_Order.end(), [&](size_t p, size_t q) {return s[p]<s[q];});
+	m_S.resize(physNodes.size());
+	std::vector<uint32_t> mf(2*physNodes.size());
 	for (size_t n=0; n<m_Order.size(); ++n)
 	{
-		const uint64_t node = nodes[m_Order[n]];
-		m_X[n] = x[m_Order[n]];
-		yz[2*n] = (uint32_t)((node/numLines[2])%numLines[1]);
-		yz[2*n+1] = (uint32_t)(node%numLines[2]);
+		unsigned int pos[3];
+		layout.DecodePhysNode(physNodes[m_Order[n]], pos);
+		m_S[n] = pos[layout.split];
+		mf[2*n] = pos[layout.mid];
+		mf[2*n+1] = pos[layout.fast];
 	}
-	m_YZ = Upload(b, yz);
+	m_MF = Upload(b, mf);
 }
 
 void GPU_PointList::Run(GPU_PointOp kind, const void* op, const Engine_Box& box, bool serial) const
 {
-	const uint64_t begin = std::lower_bound(m_X.begin(), m_X.end(), box.start[0]) - m_X.begin();
-	const uint64_t end = std::lower_bound(m_X.begin(), m_X.end(), box.stop[0]) - m_X.begin();
+	const int S = m_Layout.split, M = m_Layout.mid, F = m_Layout.fast;
+	const uint64_t begin = std::lower_bound(m_S.begin(), m_S.end(), box.start[S]) - m_S.begin();
+	const uint64_t end = std::lower_bound(m_S.begin(), m_S.end(), box.stop[S]) - m_S.begin();
 	if (begin>=end)
 		return;
 	CM_PointFilter filter = CM_PointFilter();
-	if ((box.start[1]>0) || (box.stop[1]<m_Lines[1]) || (box.start[2]>0) || (box.stop[2]<m_Lines[2]))
-		filter = CM_PointFilter{m_YZ, box.start[1], box.stop[1], box.start[2], box.stop[2]};
+	if ((box.start[M]>0) || (box.stop[M]<m_Layout.physN[M]) || (box.start[F]>0) || (box.stop[F]<m_Layout.physN[F]))
+		filter = CM_PointFilter{m_MF, box.start[M], box.stop[M], box.start[F], box.stop[F]};
 	m_B->RunPoints(kind, op, begin, end, serial, filter);
 }
 
@@ -192,22 +180,23 @@ void GPU_PointList::Run(GPU_PointOp kind, const void* op, const Engine_Box& box,
 class GPU_Ext_Excitation : public GPU_Extension
 {
 public:
-	GPU_Ext_Excitation(Operator_Ext_Excitation* op_ext, GPU_Backend* b, const unsigned int lines[3]) : m_Op(op_ext), m_B(b)
+	GPU_Ext_Excitation(Operator_Ext_Excitation* op_ext, GPU_Backend* b, const GPU_DeviceLayout& layout) : m_Op(op_ext), m_B(b), m_Layout(layout)
 	{
-		for (int a=0; a<3; ++a)
-			numLines[a] = lines[a];
 		Setup(m_Src[0], op_ext->Volt_Count, op_ext->Volt_index, op_ext->Volt_dir, op_ext->Volt_amp, op_ext->Volt_delay, op_ext->m_Exc->GetVoltageSignal());
 		Setup(m_Src[1], op_ext->Curr_Count, op_ext->Curr_index, op_ext->Curr_dir, op_ext->Curr_amp, op_ext->Curr_delay, op_ext->m_Exc->GetCurrentSignal());
 	}
 
 	virtual void Hook(bool currents, GPU_Hook h, const Engine_Box& box, unsigned int ts) {if (h==GPU_APPLY) Apply(currents, box, ts);}
-	virtual bool MidStepNodes(std::vector<uint64_t>& volt, std::vector<uint64_t>&) const {AddNodes(volt, m_Src[0].flat, numLines); return true;}
+	virtual bool MidStepNodes(std::vector<uint64_t>& volt, std::vector<uint64_t>&) const
+	{
+		volt.insert(volt.end(), m_Src[0].physNodes.begin(), m_Src[0].physNodes.end());
+		return true;
+	}
 	virtual bool ActiveBoxes(std::vector<Engine_Box>& boxes) const
 	{
-		std::vector<uint64_t> nodes;
-		AddNodes(nodes, m_Src[0].flat, numLines);
-		AddNodes(nodes, m_Src[1].flat, numLines);
-		AddNodeBoxes(boxes, std::move(nodes), numLines);
+		std::vector<uint64_t> nodes = m_Src[0].physNodes;
+		nodes.insert(nodes.end(), m_Src[1].physNodes.begin(), m_Src[1].physNodes.end());
+		AddNodeBoxes(boxes, std::move(nodes), m_Layout.physN);
 		return true;
 	}
 
@@ -215,24 +204,25 @@ protected:
 	struct Sources
 	{
 		GPU_PointList list;
-		bool serial = false;   //!< points share an edge: in order
-		std::vector<uint64_t> flat;   //!< the flat index of each point
+		bool serial = false;              //!< points share an edge: in order
+		std::vector<uint64_t> physNodes;  //!< unpadded physical node index of each point
 		Op_Excitation op;
 	};
 
 	void Setup(Sources& s, size_t count, unsigned int* const index[3], const unsigned short* dir, const FDTD_FLOAT* amp,
 	           const unsigned int* delay, const FDTD_FLOAT* signal)
 	{
-		std::vector<uint64_t> flat(count);
+		std::vector<uint64_t> devFlat(count), physNodes(count);
 		std::set<uint64_t> edges;
 		for (size_t n=0; n<count; ++n)
 		{
-			flat[n] = FlatIndex(numLines, dir[n], index[0][n], index[1][n], index[2][n]);
-			s.serial |= !edges.insert(flat[n]).second;
+			physNodes[n] = m_Layout.PhysNode(index[0][n], index[1][n], index[2][n]);
+			devFlat[n] = m_Layout.FlatIndex(dir[n], index[0][n], index[1][n], index[2][n]);
+			s.serial |= !edges.insert(devFlat[n]).second;
 		}
-		s.list.Init(m_B, numLines, flat);
-		s.op.index = Upload(m_B, s.list.Sorted(flat));
-		s.flat.swap(flat);
+		s.list.Init(m_B, m_Layout, physNodes);
+		s.op.index = Upload(m_B, s.list.Sorted(devFlat));
+		s.physNodes.swap(physNodes);
 		s.op.amp = Upload(m_B, s.list.Sorted(std::vector<float>(amp, amp+count)));
 		s.op.delay = Upload(m_B, s.list.Sorted(std::vector<uint32_t>(delay, delay+count)));
 		const unsigned int length = m_Op->m_Exc->GetLength();
@@ -253,7 +243,7 @@ protected:
 
 	Operator_Ext_Excitation* m_Op;
 	GPU_Backend* m_B;
-	unsigned int numLines[3];
+	GPU_DeviceLayout m_Layout;
 	Sources m_Src[2];
 };
 
@@ -270,15 +260,13 @@ public:
 		bool superAbsorption = false;   //!< the apply hook of the currents of Engine_Ext_Absorbing_BC
 		unsigned int line, shift;       //!< along ny
 		Engine_Box box;                 //!< bounding box covering both line and shift
-		std::vector<uint64_t> nodes;    //!< the nodes on the sheet and next to it
+		std::vector<uint64_t> nodes;    //!< unpadded physical nodes on the sheet and next to it
 		GPU_PointList list;
 		Op_Sheet op;
 	};
 
-	GPU_Ext_Sheet(GPU_Backend* b, const unsigned int lines[3], int ny, unsigned int start_TS) : m_B(b), m_ny(ny), m_StartTS(start_TS)
+	GPU_Ext_Sheet(GPU_Backend* b, const GPU_DeviceLayout& layout, int ny, unsigned int start_TS) : m_B(b), m_Layout(layout), m_ny(ny), m_StartTS(start_TS)
 	{
-		for (int a=0; a<3; ++a)
-			numLines[a] = lines[a];
 	}
 
 	//! the points of field \a f: (i, j) in [0, ni) x [0, nj) at p0 + (i, j) along nyP and nyPP, K1 and K2 by \a K(c, i, j)
@@ -292,14 +280,14 @@ public:
 		S.line = line;
 		S.shift = shift;
 		const int nyP = (m_ny+1)%3, nyPP = (m_ny+2)%3;
+		const unsigned int* numLines = m_Layout.physN;
 		S.box.start[m_ny] = std::min(line, shift);
 		S.box.stop[m_ny]  = std::min(numLines[m_ny], std::max(line, shift) + 1);
 		S.box.start[nyP]  = p0P;
 		S.box.stop[nyP]   = std::min(numLines[nyP], p0P + ni);
 		S.box.start[nyPP] = p0PP;
 		S.box.stop[nyPP]  = std::min(numLines[nyPP], p0PP + nj);
-		const uint64_t nodes = (uint64_t)numLines[0]*numLines[1]*numLines[2];
-		std::vector<uint64_t> il, is;
+		std::vector<uint64_t> il_phys, is_phys, il_dev, is_dev;
 		std::vector<float> k1[2], k2[2];
 		unsigned int pos[3];
 		for (unsigned int i=0; i<ni; ++i)
@@ -308,28 +296,30 @@ public:
 				pos[nyP] = p0P+i;
 				pos[nyPP] = p0PP+j;
 				pos[m_ny] = line;
-				il.push_back(((uint64_t)pos[0]*numLines[1] + pos[1])*numLines[2] + pos[2]);
+				il_phys.push_back(m_Layout.PhysNode(pos[0], pos[1], pos[2]));
+				il_dev.push_back(m_Layout.DevNode(pos));
 				pos[m_ny] = shift;
-				is.push_back(((uint64_t)pos[0]*numLines[1] + pos[1])*numLines[2] + pos[2]);
+				is_phys.push_back(m_Layout.PhysNode(pos[0], pos[1], pos[2]));
+				is_dev.push_back(m_Layout.DevNode(pos));
 				for (int c=0; c<2; ++c)
 				{
 					k1[c].push_back(K1(c, i, j));
 					k2[c].push_back(superAbsorption ? K2(c, i, j) : 0.0f);
 				}
 			}
-		S.list.Init(m_B, numLines, il);
-		S.nodes = il;
-		S.nodes.insert(S.nodes.end(), is.begin(), is.end());
-		S.op.line = Upload(m_B, S.list.Sorted(il));
-		S.op.shift = Upload(m_B, S.list.Sorted(is));
+		S.list.Init(m_B, m_Layout, il_phys);
+		S.nodes = il_phys;
+		S.nodes.insert(S.nodes.end(), is_phys.begin(), is_phys.end());
+		S.op.line = Upload(m_B, S.list.Sorted(il_dev));
+		S.op.shift = Upload(m_B, S.list.Sorted(is_dev));
 		for (int c=0; c<2; ++c)
 		{
 			S.op.K1[c] = Upload(m_B, S.list.Sorted(k1[c]));
 			S.op.K2[c] = Upload(m_B, S.list.Sorted(k2[c]));
-			S.op.s[c] = Upload(m_B, std::vector<float>(il.size(), 0.0f));
+			S.op.s[c] = Upload(m_B, std::vector<float>(il_phys.size(), 0.0f));
 		}
-		S.op.offset[0] = nyP*nodes;
-		S.op.offset[1] = nyPP*nodes;
+		S.op.offset[0] = (uint64_t)m_Layout.inv_pi[nyP]*m_Layout.sNDev;
+		S.op.offset[1] = (uint64_t)m_Layout.inv_pi[nyPP]*m_Layout.sNDev;
 	}
 
 	virtual void Hook(bool currents, GPU_Hook h, const Engine_Box& box, unsigned int ts) {Run(currents, h, box, ts);}
@@ -368,7 +358,7 @@ protected:
 	}
 
 	GPU_Backend* m_B;
-	unsigned int numLines[3];
+	GPU_DeviceLayout m_Layout;
 	int m_ny;
 	unsigned int m_StartTS;
 	Sheet m_Sheet[2];
@@ -377,9 +367,9 @@ protected:
 class GPU_Ext_Mur_ABC
 {
 public:
-	static GPU_Extension* New(Operator_Ext_Mur_ABC* op, Engine_Ext_Mur_ABC* eng_ext, GPU_Backend* b, const unsigned int numLines[3])
+	static GPU_Extension* New(Operator_Ext_Mur_ABC* op, Engine_Ext_Mur_ABC* eng_ext, GPU_Backend* b, const GPU_DeviceLayout& layout)
 	{
-		GPU_Ext_Sheet* s = new GPU_Ext_Sheet(b, numLines, op->m_ny, eng_ext->GetStartTimestep());
+		GPU_Ext_Sheet* s = new GPU_Ext_Sheet(b, layout, op->m_ny, eng_ext->GetStartTimestep());
 		auto K1 = [op](int c, unsigned int i, unsigned int j) {return (c==0) ? op->m_Mur_Coeff_nyP(i, j) : op->m_Mur_Coeff_nyPP(i, j);};
 		s->Setup(0, op->m_LineNr, op->m_LineNr_Shift, 0, 0, op->m_numLines[0], op->m_numLines[1], K1, K1, false);
 		return s;
@@ -389,9 +379,9 @@ public:
 class GPU_Ext_Absorbing_BC
 {
 public:
-	static GPU_Extension* New(Operator_Ext_Absorbing_BC* op, GPU_Backend* b, const unsigned int numLines[3])
+	static GPU_Extension* New(Operator_Ext_Absorbing_BC* op, GPU_Backend* b, const GPU_DeviceLayout& layout)
 	{
-		GPU_Ext_Sheet* s = new GPU_Ext_Sheet(b, numLines, op->m_ny, 0);
+		GPU_Ext_Sheet* s = new GPU_Ext_Sheet(b, layout, op->m_ny, 0);
 		const unsigned int* p0 = op->m_sheetX0;
 		const bool pos = op->m_normalSignPositive;
 		auto K1 = [op](int c, unsigned int i, unsigned int j) {return (c==0) ? op->m_K1_nyP(i, j) : op->m_K1_nyPP(i, j);};
@@ -411,22 +401,21 @@ public:
 class GPU_Ext_LumpedRLC : public GPU_Extension
 {
 public:
-	GPU_Ext_LumpedRLC(Operator_Ext_LumpedRLC* op, GPU_Backend* b, const unsigned int numLines[3]) : m_B(b)
+	GPU_Ext_LumpedRLC(Operator_Ext_LumpedRLC* op, GPU_Backend* b, const GPU_DeviceLayout& layout) : m_B(b), m_Layout(layout)
 	{
-		for (int a=0; a<3; ++a)
-			m_NumLines[a] = numLines[a];
 		const size_t count = op->RLC_count;
-		std::vector<uint64_t> flat(count);
+		std::vector<uint64_t> devFlat(count), physNodes(count);
 		std::set<uint64_t> edges;
 		for (size_t n=0; n<count; ++n)
 		{
-			flat[n] = FlatIndex(numLines, op->v_RLC_dir[n], op->v_RLC_pos[0][n], op->v_RLC_pos[1][n], op->v_RLC_pos[2][n]);
-			m_Serial |= !edges.insert(flat[n]).second;
+			physNodes[n] = m_Layout.PhysNode(op->v_RLC_pos[0][n], op->v_RLC_pos[1][n], op->v_RLC_pos[2][n]);
+			devFlat[n] = m_Layout.FlatIndex(op->v_RLC_dir[n], op->v_RLC_pos[0][n], op->v_RLC_pos[1][n], op->v_RLC_pos[2][n]);
+			m_Serial |= !edges.insert(devFlat[n]).second;
 		}
-		m_List.Init(m_B, numLines, flat);
-		AddNodes(m_Nodes, flat, numLines);
+		m_List.Init(m_B, m_Layout, physNodes);
+		m_Nodes.swap(physNodes);
 		auto up = [&](const FDTD_FLOAT* v) {return Upload(m_B, m_List.Sorted(std::vector<float>(v, v+count)));};
-		m_Op.index = Upload(m_B, m_List.Sorted(flat));
+		m_Op.index = Upload(m_B, m_List.Sorted(devFlat));
 		m_Op.ilv = up(op->v_RLC_ilv);
 		m_Op.i2v = up(op->v_RLC_i2v);
 		m_Op.vvd = up(op->v_RLC_vvd);
@@ -454,7 +443,7 @@ public:
 			Run(box, ts, h==GPU_PRE);
 	}
 	virtual bool MidStepNodes(std::vector<uint64_t>& volt, std::vector<uint64_t>&) const {volt.insert(volt.end(), m_Nodes.begin(), m_Nodes.end()); return true;}
-	virtual bool ActiveBoxes(std::vector<Engine_Box>& boxes) const {AddNodeBoxes(boxes, m_Nodes, m_NumLines); return true;}
+	virtual bool ActiveBoxes(std::vector<Engine_Box>& boxes) const {AddNodeBoxes(boxes, m_Nodes, m_Layout.physN); return true;}
 
 protected:
 	// the rings hold timesteps ts, ts-1, ts-2 at [ts%3], [(ts+2)%3], [(ts+1)%3], see Engine_Ext_LumpedRLC
@@ -482,7 +471,7 @@ protected:
 	}
 
 	GPU_Backend* m_B;
-	unsigned int m_NumLines[3];
+	GPU_DeviceLayout m_Layout;
 	GPU_PointList m_List;
 	std::vector<uint64_t> m_Nodes;
 	bool m_Serial = false;
@@ -497,13 +486,14 @@ protected:
 class GPU_Ext_TFSF : public GPU_Extension
 {
 public:
-	GPU_Ext_TFSF(Operator_Ext_TFSF* op, GPU_Backend* b, const unsigned int numLines[3]) : m_Op(op), m_B(b)
+	GPU_Ext_TFSF(Operator_Ext_TFSF* op, GPU_Backend* b, const GPU_DeviceLayout& layout) : m_Op(op), m_B(b), m_Layout(layout)
 	{
+		const unsigned int* numLines = m_Layout.physN;
 		for (int f=0; f<2; ++f)
 		{
 			const bool volt = (f==0);
 			// the points in the order of Engine_Ext_TFSF::PlanesImpl()
-			std::vector<uint64_t> flat;
+			std::vector<uint64_t> devFlat, physNodes;
 			std::vector<uint32_t> delay;
 			std::vector<float> dd, amp;
 			unsigned int pos[3];
@@ -523,7 +513,8 @@ public:
 							const unsigned int ui_pos = (pos[nP]-op->m_Start[nP])*op->m_numLines[nPP] + (pos[nPP]-op->m_Start[nPP]);
 							for (int c=0; c<2; ++c)
 							{
-								flat.push_back(FlatIndex(numLines, (c==0) ? nP : nPP, pos[0], pos[1], pos[2]));
+								physNodes.push_back(m_Layout.PhysNode(pos[0], pos[1], pos[2]));
+								devFlat.push_back(m_Layout.FlatIndex((c==0) ? nP : nPP, pos[0], pos[1], pos[2]));
 								delay.push_back(volt ? op->m_VoltDelay[n][side][c][ui_pos] : op->m_CurrDelay[n][side][c][ui_pos]);
 								dd.push_back(volt ? op->m_VoltDelayDelta[n][side][c][ui_pos] : op->m_CurrDelayDelta[n][side][c][ui_pos]);
 								amp.push_back(volt ? op->m_VoltAmp[n][side][c][ui_pos] : op->m_CurrAmp[n][side][c][ui_pos]);
@@ -532,7 +523,7 @@ public:
 				}
 			}
 			if (volt)
-				AddNodes(m_VoltNodes, flat, numLines);
+				m_VoltNodes = physNodes;
 			for (int n=0; n<3; ++n)
 			{
 				const int nP = (n+1)%3, nPP = (n+2)%3;
@@ -556,9 +547,9 @@ public:
 			}
 			// pass k: the k-th addition to a field value
 			std::map<uint64_t, unsigned int> seen;
-			std::vector<unsigned int> pass(flat.size());
-			for (size_t p=0; p<flat.size(); ++p)
-				pass[p] = seen[flat[p]]++;
+			std::vector<unsigned int> pass(devFlat.size());
+			for (size_t p=0; p<devFlat.size(); ++p)
+				pass[p] = seen[devFlat[p]]++;
 			unsigned int passes = 0;
 			for (unsigned int k : pass)
 				passes = std::max(passes, k+1);
@@ -570,13 +561,13 @@ public:
 			for (unsigned int k=0; k<passes; ++k)
 			{
 				std::vector<size_t> sel;
-				for (size_t p=0; p<flat.size(); ++p)
+				for (size_t p=0; p<devFlat.size(); ++p)
 					if (pass[p]==k)
 						sel.push_back(p);
 				auto pick = [&](const auto& v) {std::vector<typename std::decay<decltype(v)>::type::value_type> r; for (size_t p : sel) r.push_back(v[p]); return r;};
 				Pass& P = m_Pass[f][k];
-				P.list.Init(m_B, numLines, pick(flat));
-				P.op.index = Upload(m_B, P.list.Sorted(pick(flat)));
+				P.list.Init(m_B, m_Layout, pick(physNodes));
+				P.op.index = Upload(m_B, P.list.Sorted(pick(devFlat)));
 				P.op.delay = Upload(m_B, P.list.Sorted(pick(delay)));
 				P.op.dd = Upload(m_B, P.list.Sorted(pick(dd)));
 				P.op.amp = Upload(m_B, P.list.Sorted(pick(amp)));
@@ -610,6 +601,7 @@ protected:
 
 	Operator_Ext_TFSF* m_Op;
 	GPU_Backend* m_B;
+	GPU_DeviceLayout m_Layout;
 	std::vector<Pass> m_Pass[2];
 	std::vector<uint64_t> m_VoltNodes;
 	std::vector<Engine_Box> m_ActiveBoxes;
@@ -621,20 +613,19 @@ protected:
 class GPU_Ext_SteadyState : public GPU_Extension
 {
 public:
-	GPU_Ext_SteadyState(Operator_Ext_SteadyState* op, Engine_Ext_SteadyState* eng_ext, GPU_Backend* b, const unsigned int numLines[3])
-		: m_EngExt(eng_ext), m_B(b), m_Period(op->m_TS_period)
+	GPU_Ext_SteadyState(Operator_Ext_SteadyState* op, Engine_Ext_SteadyState* eng_ext, GPU_Backend* b, const GPU_DeviceLayout& layout)
+		: m_EngExt(eng_ext), m_B(b), m_Period(op->m_TS_period), m_Layout(layout)
 	{
 		const size_t count = op->m_E_probe_dir.size();
-		std::vector<uint64_t> flat(count);
+		std::vector<uint64_t> devFlat(count), physNodes(count);
 		for (size_t n=0; n<count; ++n)
 		{
-			flat[n] = FlatIndex(numLines, op->m_E_probe_dir.at(n), op->m_E_probe_pos[0].at(n), op->m_E_probe_pos[1].at(n), op->m_E_probe_pos[2].at(n));
+			physNodes[n] = m_Layout.PhysNode(op->m_E_probe_pos[0].at(n), op->m_E_probe_pos[1].at(n), op->m_E_probe_pos[2].at(n));
+			devFlat[n] = m_Layout.FlatIndex(op->m_E_probe_dir.at(n), op->m_E_probe_pos[0].at(n), op->m_E_probe_pos[1].at(n), op->m_E_probe_pos[2].at(n));
 		}
-		m_List.Init(m_B, numLines, flat);
-		m_Flat = flat;
-		for (int a=0; a<3; ++a)
-			m_NumLines[a] = numLines[a];
-		m_Op.index = Upload(m_B, m_List.Sorted(flat));
+		m_List.Init(m_B, m_Layout, physNodes);
+		m_PhysNodes.swap(physNodes);
+		m_Op.index = Upload(m_B, m_List.Sorted(devFlat));
 		m_Op.length = 2*m_Period;
 		m_Host.assign(std::max<size_t>(count, 1)*2*(size_t)m_Period, 0.0f);
 		m_Op.records = Upload(m_B, m_Host);
@@ -663,7 +654,7 @@ public:
 	virtual bool ActiveBoxes(std::vector<Engine_Box>&) const {return true;}   // read-only: handled via ReadOnlyVoltNodes()
 	virtual bool ReadOnlyVoltNodes(std::vector<uint64_t>& nodes) const
 	{
-		AddNodes(nodes, m_Flat, m_NumLines);
+		nodes.insert(nodes.end(), m_PhysNodes.begin(), m_PhysNodes.end());
 		return true;
 	}
 
@@ -678,8 +669,8 @@ protected:
 	Engine_Ext_SteadyState* m_EngExt;
 	GPU_Backend* m_B;
 	unsigned int m_Period;
-	unsigned int m_NumLines[3];
-	std::vector<uint64_t> m_Flat;
+	GPU_DeviceLayout m_Layout;
+	std::vector<uint64_t> m_PhysNodes;
 	GPU_PointList m_List;
 	Op_SteadyState m_Op;
 	std::vector<float> m_Host;
@@ -687,17 +678,20 @@ protected:
 
 /***************************************************************************************************/
 
-//! Engine_Ext_Cylinder on the device (a closed alpha mesh)
+//! Engine_Ext_Cylinder on the device (a closed alpha mesh, always identity axis order fast=z)
 class GPU_Ext_Cylinder : public GPU_Extension
 {
 public:
-	GPU_Ext_Cylinder(Operator_Ext_Cylinder* op, GPU_Backend* b, const unsigned int lines[3]) : m_B(b), m_Closed(op->CC_closedAlpha), m_R0(op->CC_R0_included)
+	GPU_Ext_Cylinder(Operator_Ext_Cylinder* op, GPU_Backend* b, const GPU_DeviceLayout& layout) : m_B(b), m_Closed(op->CC_closedAlpha), m_R0(op->CC_R0_included)
 	{
+		if (layout.fast!=2)
+			throw std::logic_error("GPU_Ext_Cylinder: cylindrical mesh requires fast axis z");
 		for (int a=0; a<3; ++a)
-			numLines[a] = lines[a];
+			numLines[a] = layout.physN[a];
 		m_Op.ny = numLines[1];
 		m_Op.nz = numLines[2];
-		m_Op.N = (uint64_t)numLines[0]*numLines[1]*numLines[2];
+		m_Op.stride_z = layout.strideF;
+		m_Op.N = layout.sNDev;
 		m_Op.vv_R0 = Upload(m_B, m_R0 ? std::vector<float>(op->vv_R0, op->vv_R0+numLines[2]) : std::vector<float>());
 		m_Op.vi_R0 = Upload(m_B, m_R0 ? std::vector<float>(op->vi_R0, op->vi_R0+numLines[2]) : std::vector<float>());
 	}
@@ -764,9 +758,8 @@ protected:
 class GPU_Ext_Dispersive : public GPU_Extension
 {
 public:
-	GPU_Ext_Dispersive(Operator_Ext_LorentzMaterial* op, GPU_Backend* b, const unsigned int lines[3]) : m_B(b), m_Debye(false)
+	GPU_Ext_Dispersive(Operator_Ext_LorentzMaterial* op, GPU_Backend* b, const GPU_DeviceLayout& layout) : m_B(b), m_Debye(false), m_Layout(layout)
 	{
-		Init(lines);
 		for (int o=0; o<op->m_Order; ++o)
 			for (int f=0; f<2; ++f)
 			{
@@ -785,9 +778,8 @@ public:
 			}
 	}
 
-	GPU_Ext_Dispersive(Operator_Ext_DebyeMaterial* op, GPU_Backend* b, const unsigned int lines[3]) : m_B(b), m_Debye(true)
+	GPU_Ext_Dispersive(Operator_Ext_DebyeMaterial* op, GPU_Backend* b, const GPU_DeviceLayout& layout) : m_B(b), m_Debye(true), m_Layout(layout)
 	{
-		Init(lines);
 		// one cell list for all poles, the voltages only (Operator_Ext_DebyeMaterial)
 		Order& ord = Add(0, op->m_LM_Count.at(0), op->m_LM_pos[0]);
 		ord.op.poles = op->m_PoleCount;
@@ -822,25 +814,19 @@ public:
 		for (int f=0; f<2; ++f)
 			for (const Order& o : m_Orders[f])
 				nodes.insert(nodes.end(), o.nodes.begin(), o.nodes.end());
-		AddNodeBoxes(boxes, std::move(nodes), numLines);
+		AddNodeBoxes(boxes, std::move(nodes), m_Layout.physN);
 		return true;
 	}
 
 protected:
-	//! the cells of one order of the voltages or currents, sorted along x
+	//! the cells of one order of the voltages or currents, sorted along device split axis
 	struct Order
 	{
 		GPU_PointList list;
 		bool serial = false;           //!< a cell twice: the apply passes in order
-		std::vector<uint64_t> nodes;   //!< the node of each cell, in the order of the operator extension
+		std::vector<uint64_t> nodes;   //!< unpadded physical node of each cell, in the order of the operator extension
 		Op_Dispersive op;
 	};
-
-	void Init(const unsigned int lines[3])
-	{
-		for (int a=0; a<3; ++a)
-			numLines[a] = lines[a];
-	}
 
 	//! the order of field \a f with \a count cells at \a pos, with its state of the apply pass
 	Order& Add(int f, size_t count, unsigned int* const pos[3])
@@ -849,30 +835,35 @@ protected:
 		Order& o = m_Orders[f].back();
 		std::memset(&o.op, 0, sizeof(o.op));
 		o.nodes.resize(count);
+		std::vector<uint64_t> devNodes(count);
 		for (size_t i=0; i<count; ++i)
 		{
-			o.nodes[i] = ((uint64_t)pos[0][i]*numLines[1] + pos[1][i])*numLines[2] + pos[2][i];
+			o.nodes[i] = m_Layout.PhysNode(pos[0][i], pos[1][i], pos[2][i]);
+			devNodes[i] = m_Layout.DevNode(pos[0][i], pos[1][i], pos[2][i]);
 		}
 		std::vector<uint64_t> sorted(o.nodes);
 		std::sort(sorted.begin(), sorted.end());
 		o.serial = std::adjacent_find(sorted.begin(), sorted.end())!=sorted.end();
-		o.list.Init(m_B, numLines, o.nodes);
-		o.op.node = Upload(m_B, o.list.Sorted(o.nodes));
-		o.op.sN = (uint64_t)numLines[0]*numLines[1]*numLines[2];
+		o.list.Init(m_B, m_Layout, o.nodes);
+		o.op.node = Upload(m_B, o.list.Sorted(devNodes));
+		o.op.sN = m_Layout.sNDev;
 		o.op.count = count;
 		o.op.ade = Upload(m_B, std::vector<float>(3*count, 0.0f));
 		return o;
 	}
 
-	//! the coefficients c[k][n][i] of \a poles poles at [(k*3 + n)*count + p] of the sorted points p
+	//! the coefficients c[k][pi[cd]][i] of \a poles poles at [(k*3 + cd)*count + p] of the sorted points p in device component order
 	std::vector<float> Gather(const Order& o, int poles, FDTD_FLOAT** const* c) const
 	{
 		const size_t count = o.op.count;
 		std::vector<float> v(3*count*poles);
 		for (int k=0; k<poles; ++k)
-			for (int n=0; n<3; ++n)
+			for (int cd=0; cd<3; ++cd)
+			{
+				const int pn = m_Layout.pi[cd];
 				for (size_t p=0; p<count; ++p)
-					v[(k*3 + n)*count + p] = c[k][n][o.list.Order()[p]];
+					v[(k*3 + cd)*count + p] = c[k][pn][o.list.Order()[p]];
+			}
 		return v;
 	}
 
@@ -888,39 +879,39 @@ protected:
 
 	GPU_Backend* m_B;
 	bool m_Debye;
-	unsigned int numLines[3];
+	GPU_DeviceLayout m_Layout;
 	std::vector<Order> m_Orders[2];   //!< of the voltages, of the currents
 };
 
-GPU_Extension* GPU_CreateExtension(Engine_Extension* eng_ext, GPU_Backend* backend, const unsigned int numLines[3])
+GPU_Extension* GPU_CreateExtension(Engine_Extension* eng_ext, GPU_Backend* backend, const GPU_DeviceLayout& layout)
 {
 	if (dynamic_cast<Engine_Ext_Excitation*>(eng_ext))
 		if (Operator_Ext_Excitation* op = dynamic_cast<Operator_Ext_Excitation*>(eng_ext->GetOperatorExtension()))
-			return new GPU_Ext_Excitation(op, backend, numLines);
+			return new GPU_Ext_Excitation(op, backend, layout);
 	if (Engine_Ext_Mur_ABC* e = dynamic_cast<Engine_Ext_Mur_ABC*>(eng_ext))
 		if (Operator_Ext_Mur_ABC* op = dynamic_cast<Operator_Ext_Mur_ABC*>(eng_ext->GetOperatorExtension()))
-			return GPU_Ext_Mur_ABC::New(op, e, backend, numLines);
+			return GPU_Ext_Mur_ABC::New(op, e, backend, layout);
 	if (dynamic_cast<Engine_Ext_Absorbing_BC*>(eng_ext))
 		if (Operator_Ext_Absorbing_BC* op = dynamic_cast<Operator_Ext_Absorbing_BC*>(eng_ext->GetOperatorExtension()))
-			return GPU_Ext_Absorbing_BC::New(op, backend, numLines);
+			return GPU_Ext_Absorbing_BC::New(op, backend, layout);
 	if (dynamic_cast<Engine_Ext_LumpedRLC*>(eng_ext))
 		if (Operator_Ext_LumpedRLC* op = dynamic_cast<Operator_Ext_LumpedRLC*>(eng_ext->GetOperatorExtension()))
-			return new GPU_Ext_LumpedRLC(op, backend, numLines);
+			return new GPU_Ext_LumpedRLC(op, backend, layout);
 	if (dynamic_cast<Engine_Ext_TFSF*>(eng_ext))
 		if (Operator_Ext_TFSF* op = dynamic_cast<Operator_Ext_TFSF*>(eng_ext->GetOperatorExtension()))
-			return new GPU_Ext_TFSF(op, backend, numLines);
+			return new GPU_Ext_TFSF(op, backend, layout);
 	if (Engine_Ext_SteadyState* e = dynamic_cast<Engine_Ext_SteadyState*>(eng_ext))
 		if (Operator_Ext_SteadyState* op = dynamic_cast<Operator_Ext_SteadyState*>(eng_ext->GetOperatorExtension()))
-			return new GPU_Ext_SteadyState(op, e, backend, numLines);
+			return new GPU_Ext_SteadyState(op, e, backend, layout);
 	if (dynamic_cast<Engine_Ext_Cylinder*>(eng_ext))
 		if (Operator_Ext_Cylinder* op = dynamic_cast<Operator_Ext_Cylinder*>(eng_ext->GetOperatorExtension()))
-			return new GPU_Ext_Cylinder(op, backend, numLines);
+			return new GPU_Ext_Cylinder(op, backend, layout);
 	if (dynamic_cast<Engine_Ext_LorentzMaterial*>(eng_ext))
 		if (Operator_Ext_LorentzMaterial* op = dynamic_cast<Operator_Ext_LorentzMaterial*>(eng_ext->GetOperatorExtension()))
-			return new GPU_Ext_Dispersive(op, backend, numLines);
+			return new GPU_Ext_Dispersive(op, backend, layout);
 	if (dynamic_cast<Engine_Ext_DebyeMaterial*>(eng_ext))
 		if (Operator_Ext_DebyeMaterial* op = dynamic_cast<Operator_Ext_DebyeMaterial*>(eng_ext->GetOperatorExtension()))
-			return new GPU_Ext_Dispersive(op, backend, numLines);
+			return new GPU_Ext_Dispersive(op, backend, layout);
 	return NULL;
 }
 
@@ -928,8 +919,8 @@ GPU_Extension* GPU_CreateExtension(Engine_Extension* eng_ext, GPU_Backend* backe
 
 namespace
 {
-//! the operation of the coupling of grids with \a nb and \a ns lines
-Op_MultiGrid MultiGridOp(const unsigned int nb[3], const unsigned int ns[3])
+//! the operation of the coupling of grids with \a nb and \a ns lines and padded z strides \a sbz, \a ssz
+Op_MultiGrid MultiGridOp(const unsigned int nb[3], const unsigned int ns[3], unsigned int sbz, unsigned int ssz)
 {
 	Op_MultiGrid op;
 	std::memset(&op, 0, sizeof(op));
@@ -938,6 +929,8 @@ Op_MultiGrid MultiGridOp(const unsigned int nb[3], const unsigned int ns[3])
 		op.nb[a] = nb[a];
 		op.ns[a] = ns[a];
 	}
+	op.sbz = sbz;
+	op.ssz = ssz;
 	return op;
 }
 }
@@ -952,6 +945,8 @@ SubGrid_Coupling_GPU::SubGrid_Coupling_GPU(Engine_GPU* base, Engine_GPU* sub, co
 		m_BaseLines[a] = op->GetNumberOfLines(a, true);
 		m_SubLines[a] = op->GetInnerOperator()->GetNumberOfLines(a, true);
 	}
+	m_BaseStrideZ = base->GetDeviceLayout().strideF;
+	m_SubStrideZ = sub->GetDeviceLayout().strideF;
 	SetWeights(m_Volt, interpol.pos_v_2p, interpol.pos_v_2pp, interpol.w_v_2p, interpol.w_v_2pp);
 	SetWeights(m_Curr, interpol.pos_i_2p, interpol.pos_i_2pp, interpol.w_i_2p, interpol.w_i_2pp);
 }
@@ -960,7 +955,7 @@ void SubGrid_Coupling_GPU::SyncVoltages()
 {
 	if (m_SplitPos<1)
 		return;
-	Op_MultiGrid op = MultiGridOp(m_BaseLines, m_SubLines);
+	Op_MultiGrid op = MultiGridOp(m_BaseLines, m_SubLines, m_BaseStrideZ, m_SubStrideZ);
 	op.base = m_Base->DeviceField(false);
 	op.sub = m_Sub->DeviceField(false);
 	op.r0 = m_SplitPos-1;
@@ -1003,7 +998,7 @@ void SubGrid_Coupling_GPU::SetWeights(Weights& w, const std::vector<unsigned int
 void SubGrid_Coupling_GPU::Interpolate(bool currents, unsigned int r0, unsigned int count)
 {
 	const Weights& w = currents ? m_Curr : m_Volt;
-	Op_MultiGrid op = MultiGridOp(m_BaseLines, m_SubLines);
+	Op_MultiGrid op = MultiGridOp(m_BaseLines, m_SubLines, m_BaseStrideZ, m_SubStrideZ);
 	op.base = m_Base->DeviceField(currents);
 	op.sub = m_Sub->DeviceField(currents);
 	op.pos_2p = w.p2p;

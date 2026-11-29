@@ -46,8 +46,12 @@ bool GPU_Backend_Reference::Init(const Operator* op, const GPU_CellModel& model)
 		numLines[n] = op ? op->GetNumberOfLines(n, true) : model.numLines[n];
 	if ((model.numLines[0]!=numLines[0]) || (model.numLines[1]!=numLines[1]) || (model.numLines[2]!=numLines[2]))
 		return false;
-	m_volt.Init("gpu_volt", numLines);
-	m_curr.Init("gpu_curr", numLines);
+	m_Layout = model.layout;
+	if (m_Layout.sNDev==0)
+		m_Layout = GPU_DeviceLayout::Make(numLines, 2, numLines[2]);
+	const size_t total = (size_t)(3u*m_Layout.sNDev);
+	m_volt.assign(total, 0.0f);
+	m_curr.assign(total, 0.0f);
 	m_Volt = &m_volt;
 	m_Curr = &m_curr;
 	m_WFVolt = &m_wfVolt;
@@ -76,12 +80,12 @@ bool GPU_Backend_Reference::Init(const Operator* op, const GPU_CellModel& model)
 	return true;
 }
 
-// the kernels of the device backends (kernels/cell_update.h) on the nodes of the box, an x plane per item
+// the kernels of the device backends (kernels/cell_update.h) on the nodes of the box, a split plane per item
 void GPU_Backend_Reference::Update(bool voltages, const Engine_Box& box)
 {
-	const unsigned int nx = numLines[0], ny = numLines[1], nz = numLines[2];
+	const unsigned int nx = m_Layout.devN[0], ny = m_Layout.devN[1], nz = m_Layout.devN[2], sz = m_Layout.strideF;
 	CM_Box b;
-	if (!GPU_UpdateBox(box, nx, ny, nz, b))
+	if (!GPU_UpdateBox(box, m_Layout, b))
 		return;
 	float* V = m_Volt->data();
 	float* I = m_Curr->data();
@@ -92,9 +96,9 @@ void GPU_Backend_Reference::Update(bool voltages, const Engine_Box& box)
 			for (unsigned int y=b.y0; y<b.y1; ++y)
 				for (unsigned int z=b.z0; z<b.z1; ++z)
 					if (voltages)
-						cm_update_voltages<uint32_t>(V, I, index, F, nx, ny, nz, x, y, z);
+						cm_update_voltages<uint32_t>(V, I, index, F, nx, ny, nz, sz, x, y, z);
 					else
-						cm_update_currents<uint32_t>(I, V, index, F, nx, ny, nz, x, y, z);
+						cm_update_currents<uint32_t>(I, V, index, F, nx, ny, nz, sz, x, y, z);
 	});
 }
 
@@ -154,8 +158,9 @@ bool GPU_Backend_Reference::PrepareWavefront(const GPU_WavefrontPlan& plan)
 		}
 	m_WFPyramids = plan.pyramids;
 	m_WFExtraVolt0 = plan.extraVolt0;
-	m_WFVolt->Init("gpu_wf_volt", numLines);
-	m_WFCurr->Init("gpu_wf_curr", numLines);
+	const size_t total = (size_t)(3u*m_Layout.sNDev);
+	m_WFVolt->assign(total, 0.0f);
+	m_WFCurr->assign(total, 0.0f);
 	for (int f=0; f<2; ++f)
 		m_WFState[f].assign(m_State[f].size(), 0.0f);
 	if (g_settings.GetVerboseLevel()>0)
@@ -174,15 +179,15 @@ void GPU_Backend_Reference::ReleaseWavefront()
 	// if buffers were swapped, move current data back into m_volt/m_curr before freeing m_wfVolt/m_wfCurr
 	if (m_Volt==&m_wfVolt)
 	{
-		std::copy_n(m_wfVolt.data(), m_wfVolt.size(), m_volt.data());
-		std::copy_n(m_wfCurr.data(), m_wfCurr.size(), m_curr.data());
+		m_volt = m_wfVolt;
+		m_curr = m_wfCurr;
 		m_Volt = &m_volt;
 		m_Curr = &m_curr;
 		m_WFVolt = &m_wfVolt;
 		m_WFCurr = &m_wfCurr;
 	}
-	m_wfVolt.Reset();
-	m_wfCurr.Reset();
+	std::vector<FDTD_FLOAT>().swap(m_wfVolt);
+	std::vector<FDTD_FLOAT>().swap(m_wfCurr);
 	for (int f=0; f<2; ++f)
 		std::vector<float>().swap(m_WFState[f]);
 	m_WFPyramids.clear();
@@ -192,8 +197,8 @@ void GPU_Backend_Reference::ReleaseWavefront()
 
 void GPU_Backend_Reference::WavefrontStep(unsigned int k)
 {
-	const unsigned int nx = numLines[0], ny = numLines[1], nz = numLines[2];
-	const size_t sy = nz, sx = (size_t)ny*nz, sN = (size_t)nx*sx;
+	const unsigned int nx = m_Layout.devN[0], ny = m_Layout.devN[1], nz = m_Layout.devN[2], sf = m_Layout.strideF;
+	const size_t sy = sf, sx = (size_t)ny*sy, sN = (size_t)nx*sx;
 	const float* Vin = m_Volt->data();
 	const float* Iin = m_Curr->data();
 	float* Vout = m_WFVolt->data();
@@ -213,7 +218,7 @@ void GPU_Backend_Reference::WavefrontStep(unsigned int k)
 					for (unsigned int z=0; z<nz; ++z)
 					{
 						float v0, v1, v2;
-						cm_voltage_values<uint32_t>(Vin, Iin, iv, FV, nx, ny, nz, x, y, z, v0, v1, v2, true, vsOut);
+						cm_voltage_values<uint32_t>(Vin, Iin, iv, FV, nx, ny, nz, sf, x, y, z, v0, v1, v2, true, vsOut);
 						const size_t i = x*sx + y*sy + z;
 						Vout[i] = v0; Vout[sN+i] = v1; Vout[2*sN+i] = v2;
 					}
@@ -439,8 +444,8 @@ void GPU_Backend_Reference::WavefrontPyramidUpdate(bool currents, unsigned int s
 
 void GPU_Backend_Reference::CopyWavefrontPyramids()
 {
-	const unsigned int nx = numLines[0], ny = numLines[1], nz = numLines[2];
-	const size_t sN = (size_t)nx*ny*nz;
+	const unsigned int ny = m_Layout.devN[1], sf = m_Layout.strideF;
+	const size_t sN = (size_t)m_Layout.sNDev;
 	const float* Vin = m_Volt->data();
 	const float* Iin = m_Curr->data();
 	float* Vout = m_WFVolt->data();
@@ -450,13 +455,13 @@ void GPU_Backend_Reference::CopyWavefrontPyramids()
 	for (const Engine_Box& core : m_WFPyramids)
 	{
 		CM_Box b;
-		if (!GPU_UpdateBox(core, nx, ny, nz, b))
+		if (!GPU_UpdateBox(core, m_Layout, b))
 			continue;
 		for (unsigned int x=b.x0; x<b.x1; ++x)
 			for (unsigned int y=b.y0; y<b.y1; ++y)
 				for (unsigned int z=b.z0; z<b.z1; ++z)
 				{
-					const size_t i = ((size_t)x*ny + y)*nz + z;
+					const size_t i = ((size_t)x*ny + y)*sf + z;
 					Vout[i] = Vin[i]; Vout[sN+i] = Vin[sN+i]; Vout[2*sN+i] = Vin[2*sN+i];
 					Iout[i] = Iin[i]; Iout[sN+i] = Iin[sN+i]; Iout[2*sN+i] = Iin[2*sN+i];
 					if (m_Field[0].slot && !m_WFState[0].empty())
@@ -489,16 +494,28 @@ void GPU_Backend_Reference::SwapWavefrontBuffers()
 		}
 }
 
-static void CopyField(const ArrayLib::ArrayNIJK<FDTD_FLOAT>& src, ArrayLib::ArrayNIJK<FDTD_FLOAT>& dst)
-{
-	if (src.size()!=dst.size())
-		throw std::runtime_error("GPU_Backend_Reference: host and device field size mismatch");
-	std::copy_n(src.data(), src.size(), dst.data());
-}
-
 void GPU_Backend_Reference::Download(bool currents, ArrayLib::ArrayNIJK<FDTD_FLOAT>& field)
 {
-	CopyField(currents ? *m_Curr : *m_Volt, field);
+	const size_t sNHost = (size_t)m_Layout.physCells;
+	if (field.size()!=3*sNHost)
+		throw std::runtime_error("GPU_Backend_Reference: host and device field size mismatch");
+	if (field.layout()!=m_Layout.LayoutName())
+		throw std::runtime_error("GPU_Backend_Reference: host and device layout mismatch");
+	const float* src = (currents ? *m_Curr : *m_Volt).data();
+	float* dst = field.data();
+	const size_t rows = (size_t)m_Layout.devN[0]*m_Layout.devN[1];
+	const size_t nf = m_Layout.devN[2], sf = m_Layout.strideF;
+	const size_t sNDev = (size_t)m_Layout.sNDev;
+	for (int cd=0; cd<3; ++cd)
+	{
+		const float* sc = src + cd*sNDev;
+		float* dc = dst + (size_t)m_Layout.pi[cd]*sNHost;
+		if (sf==nf)
+			std::copy_n(sc, sNHost, dc);
+		else
+			for (size_t r=0; r<rows; ++r)
+				std::copy_n(sc + r*sf, nf, dc + r*nf);
+	}
 }
 
 void* GPU_Backend_Reference::DeviceAlloc(size_t bytes, const void* host)
@@ -518,15 +535,24 @@ void GPU_Backend_Reference::DeviceDownload(void* host, const void* dev, size_t b
 bool GPU_Backend_Reference::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy)
 {
 	E_energy = H_energy = 0;
+	const float* V = m_Volt->data();
+	const float* I = m_Curr->data();
 	unsigned int pos[3];
 	for (pos[0]=0; pos[0]<numNodes[0]; ++pos[0])
 		for (pos[1]=0; pos[1]<numNodes[1]; ++pos[1])
 			for (pos[2]=0; pos[2]<numNodes[2]; ++pos[2])
 			{
+				const uint64_t node = m_Layout.DevNode(pos);
 				for (int n=0; n<3; ++n)
-					E_energy += (*m_Volt)(n, pos[0], pos[1], pos[2]) * (*m_Volt)(n, pos[0], pos[1], pos[2]);
+				{
+					const float v = V[(uint64_t)m_Layout.inv_pi[n]*m_Layout.sNDev + node];
+					E_energy += v * v;
+				}
 				for (int n=0; n<3; ++n)
-					H_energy += (*m_Curr)(n, pos[0], pos[1], pos[2]) * (*m_Curr)(n, pos[0], pos[1], pos[2]);
+				{
+					const float h = I[(uint64_t)m_Layout.inv_pi[n]*m_Layout.sNDev + node];
+					H_energy += h * h;
+				}
 			}
 	return true;
 }
